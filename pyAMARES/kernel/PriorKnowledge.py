@@ -1,4 +1,6 @@
 import argparse
+import ast
+import operator
 import re
 from copy import deepcopy
 
@@ -14,6 +16,49 @@ from lmfit import Parameters
 from loguru import logger
 
 from .fid import fft_params
+
+# The only operators allowed in the cells of a prior knowledge file
+_ARITHMETIC_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _safe_arithmetic(expr):
+    """
+    Evaluate a numeric expression from a prior knowledge file without ``eval()``.
+
+    Prior knowledge files are shared between users, so their cells must never run as Python code (Issue #20).
+    Only numbers, ``+ - * /`` and parentheses are accepted.
+
+    Args:
+        expr (str): The expression, e.g. ``-16.15-(15/120.0)``.
+
+    Returns:
+        int or float: The value of the expression.
+
+    Raises:
+        ValueError: If the expression contains anything else, such as a name or a function call.
+        SyntaxError: If the expression cannot be parsed.
+    """
+
+    def evaluate(node):
+        # type() instead of isinstance() because bool is a subclass of int
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in _ARITHMETIC_OPERATORS:
+            return _ARITHMETIC_OPERATORS[type(node.op)](
+                evaluate(node.left), evaluate(node.right)
+            )
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _ARITHMETIC_OPERATORS:
+            return _ARITHMETIC_OPERATORS[type(node.op)](evaluate(node.operand))
+        raise ValueError(f"Only numbers and + - * / ( ) are allowed, got {expr!r}")
+
+    return evaluate(ast.parse(expr.strip(), mode="eval").body)
 
 
 def safe_convert_to_numeric(x):
@@ -77,7 +122,7 @@ def evaluate_expression_with_units(expr, row, MHz):
             part_value = str(row[part])
             new_expr = new_expr.replace(part, part_value)
     try:
-        return eval(new_expr)
+        return _safe_arithmetic(new_expr)
     except Exception:
         # Return the original expression if evaluation fails
         return expr
@@ -233,6 +278,33 @@ def unitconverter(df_ini, MHz=120.0):
     return df
 
 
+def _parse_bound_cell(cell):
+    """
+    Parse one bounds cell: ``(lower, upper)``, ``(lower,`` or ``, upper)``.
+
+    Args:
+        cell (str): The cell text, starting with ``(`` and/or ending with ``)``.
+
+    Returns:
+        tuple: The lower and upper bounds. A missing side is NaN.
+
+    Raises:
+        ValueError: If the cell is not in one of these forms, or a bound is not numeric.
+    """
+    try:
+        if cell.startswith("(") and cell.endswith(")"):
+            lower, upper = cell[1:-1].split(",")
+            return _safe_arithmetic(lower), _safe_arithmetic(upper)
+        if cell.startswith("("):
+            return _safe_arithmetic(cell[1:].strip().rstrip(",")), np.nan
+        return np.nan, _safe_arithmetic(cell[:-1].strip().lstrip(","))
+    except Exception as e:
+        raise ValueError(
+            f"Invalid bounds {cell!r} in the prior knowledge file. Use numbers as in '(lower, upper)', "
+            "and leave out a side that has no limit, as in '(0,' or ',100)'."
+        ) from e
+
+
 def parse_bounds(df):
     """
     Parse bounds from a DataFrame and separate them into two DataFrames for lower and upper bounds.
@@ -247,6 +319,9 @@ def parse_bounds(df):
     Returns:
         df_lb (pandas.DataFrame): A DataFrame containing the parsed lower bounds.
         df_ub (pandas.DataFrame): A DataFrame containing the parsed upper bounds.
+
+    Raises:
+        ValueError: If a bound is not numeric.
     """
     df_bounds = deepcopy(df.iloc[7:])
     df_lb = pd.DataFrame(index=df_bounds.index, columns=df_bounds.columns)
@@ -254,35 +329,15 @@ def parse_bounds(df):
 
     for col in df_bounds.columns:
         for idx in df_bounds.index:
-            if (
-                isinstance(df_bounds.at[idx, col], str)
-                and df_bounds.at[idx, col].startswith("(")
-                and df_bounds.at[idx, col].endswith(")")
-            ):
-                lb, ub = eval(df_bounds.at[idx, col])
+            cell = df_bounds.at[idx, col]
+            if isinstance(cell, str) and (cell.startswith("(") or cell.endswith(")")):
+                lb, ub = _parse_bound_cell(cell)
                 df_lb.at[idx, col] = lb
-                df_ub.at[idx, col] = ub
-            elif (
-                isinstance(df_bounds.at[idx, col], str)
-                and df_bounds.at[idx, col].startswith("(")
-                and (not df_bounds.at[idx, col].endswith(")"))
-            ):
-                lb = eval(df_bounds.at[idx, col].replace("(", "").replace(",", ""))
-                df_lb.at[idx, col] = lb
-                # df_ub.at[idx, col] = df_bounds.at[idx, col]
-                df_ub.at[idx, col] = np.nan
-            elif (
-                isinstance(df_bounds.at[idx, col], str)
-                and (not df_bounds.at[idx, col].startswith("("))
-                and df_bounds.at[idx, col].endswith(")")
-            ):
-                ub = eval(df_bounds.at[idx, col].replace(",", "").replace(")", ""))
-                df_lb.at[idx, col] = np.nan
                 df_ub.at[idx, col] = ub
             else:
                 # If the cell is NaN or None, keep it as is
-                df_lb.at[idx, col] = df_bounds.at[idx, col]
-                df_ub.at[idx, col] = df_bounds.at[idx, col]
+                df_lb.at[idx, col] = cell
+                df_ub.at[idx, col] = cell
 
     return df_lb, df_ub
 

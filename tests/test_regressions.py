@@ -1,13 +1,16 @@
 # tests/test_regressions.py
 import contextlib
+import csv
 import io
 import os
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import pyAMARES
 from pyAMARES.kernel.fid import simulate_fid
+from pyAMARES.kernel.PriorKnowledge import evaluate_expression_with_units
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PK = os.path.join(CURRENT_DIR, "singlet.csv")
@@ -114,3 +117,66 @@ def test_phase_wrapped_into_own_bounds():
     fid_parameters = init(make_fid(params))
     result = fit(fid_parameters, params=params).result_multiplets
     assert -180 <= result.loc["Peak_A", "phase(deg)"] < 0
+
+
+# Creates a file called "marker" in the working directory if it is ever run as Python code
+PAYLOAD = "__import__('pathlib').Path('marker').touch()"
+
+
+def load_pk(folder, cell, section):
+    """Load singlet.csv with the Peak_A amplitude cell of one section replaced."""
+    with open(PK, newline="") as f:
+        rows = list(csv.reader(f))
+    start = [row[0] for row in rows].index(section)
+    row = next(row for row in rows[start:] if row[0] == "amplitude")
+    row[1] = cell
+    path = str(folder / "pk.csv")
+    with open(path, "w", newline="") as f:
+        csv.writer(f).writerows(rows)
+    return quiet(
+        pyAMARES.initialize_FID, fid=None, priorknowledgefile=path, MHz=MHZ, sw=SW
+    ).initialParams
+
+
+@pytest.mark.parametrize(
+    "cell", [f"({PAYLOAD}, 1)", f"({PAYLOAD},", f",{PAYLOAD})", "(0, np.inf)", "(0)"]
+)
+def test_bounds_reject_code(tmp_path, monkeypatch, cell):
+    """Issue #20: bounds were passed to eval(), so a prior knowledge file could run code."""
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="Invalid bounds"):
+        load_pk(tmp_path, cell, "Bounds")
+    assert not (tmp_path / "marker").exists()
+
+
+def test_initial_values_do_not_run_code(tmp_path, monkeypatch):
+    """Issue #20: initial values were passed to eval() too."""
+    monkeypatch.chdir(tmp_path)
+    with contextlib.suppress(Exception):
+        load_pk(tmp_path, PAYLOAD, "Initial Values")
+    assert not (tmp_path / "marker").exists()
+
+
+@pytest.mark.parametrize(
+    "cell, expected",
+    [
+        ("(0,20)", (0, 20)),
+        ("(-1.5e1, +20.5)", (-15, 20.5)),
+        ("(5/2, 4*(3+2))", (2.5, 20)),
+        ("(0, ", (0, np.inf)),
+        (",100)", (-np.inf, 100)),
+        (", 100)", (-np.inf, 100)),
+    ],
+)
+def test_valid_bounds(tmp_path, cell, expected):
+    parameter = load_pk(tmp_path, cell, "Bounds")["ak_Peak_A"]
+    assert (parameter.min, parameter.max) == expected
+
+
+@pytest.mark.parametrize(
+    "expr, expected",
+    [("A/2", -2.5), ("A-12Hz", -5.1), ("A + 0.5 ppm", -4.5), ("2*(A-B)", -16)],
+)
+def test_initial_value_expressions(expr, expected):
+    row = pd.Series({"A": -5.0, "B": 3.0})
+    assert evaluate_expression_with_units(expr, row, 120.0) == pytest.approx(expected)

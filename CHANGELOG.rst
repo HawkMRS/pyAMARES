@@ -1,6 +1,20 @@
 Latest Changes
 --------------
 
+v0.3.38dev
+~~~~~~~~~~
+
+**Security**
+  - Prior knowledge files can no longer run Python code (`Issue #20`_). Cells in the bounds and initial value rows were passed to ``eval()``, so a crafted CSV or Excel file could run any command when it was loaded by ``initialize_FID`` or ``amaresFit``. These cells now accept only numbers, ``+ - * /`` and parentheses, plus peak names and ``Hz``/``ppm`` units in the initial values. Versions up to and including v0.3.37dev are affected; do not load prior knowledge files from untrusted sources with them.
+
+**Changed**
+  - Bounds that are not numeric raise a ``ValueError`` that shows the cell. This includes ``(0, np.inf)``, which used to work by accident; write ``(0,`` for a bound without an upper limit.
+
+Thanks to `@r3vpwnx`_ (Dilanka Kaushal Hewage) for reporting `Issue #20`_ and suggesting a patch.
+
+.. _Issue #20: https://github.com/HawkMRS/pyAMARES/issues/20
+.. _@r3vpwnx: https://github.com/r3vpwnx
+
 v0.3.37dev
 ~~~~~~~~~~
 
