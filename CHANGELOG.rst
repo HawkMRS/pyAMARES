@@ -1,7 +1,7 @@
 Latest Changes
 --------------
 
-Unreleased
+v0.3.39dev
 ~~~~~~~~~~
 
 **Fixed**
