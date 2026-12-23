@@ -1,7 +1,7 @@
 Latest Changes
 --------------
 
-Unreleased
+v0.3.39dev
 ~~~~~~~~~~
 
 **Fixed**
@@ -9,8 +9,8 @@ Unreleased
   - The CRLBs no longer treat fixed parameters, such as ``g`` with the default ``g_global=0.0``, as unknown if no parameters are linked in the prior knowledge or after ``HSVDinitializer`` without prior knowledge. These CRLBs were too large, by about 25% for the two peaks in the HSVD tutorial.
   - ``create_pmatrix`` assigns every link to the right parameter if some parameters are linked to a fixed parameter, or to a parameter that is linked itself. The CRLBs were wrong in this case.
 
-Web interface (unreleased)
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+Web interface
+^^^^^^^^^^^^^
 
 **Added**
   - Added an ``override_constraints`` option to the simulation mode of the web interface. This allows users to override the constraints defined in the prior knowledge dataset.
