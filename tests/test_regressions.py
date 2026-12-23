@@ -3,6 +3,7 @@ import contextlib
 import csv
 import io
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -117,6 +118,176 @@ def test_phase_wrapped_into_own_bounds():
     fid_parameters = init(make_fid(params))
     result = fit(fid_parameters, params=params).result_multiplets
     assert -180 <= result.loc["Peak_A", "phase(deg)"] < 0
+
+
+def test_simulated_noise_is_complex():
+    """Noise was only added to the real part of the FID."""
+    n = 200000
+    pure = np.zeros(2 * n, dtype=complex)  # Its last half has no signal
+    pure[:n] = np.linspace(9, 1, n) * np.exp(0.5j)
+    window = (n // 2, n)
+    np.random.seed(0)
+    noisy = pyAMARES.add_noise_FID(pure, snr_target=20, indsignal=window)
+    noise = noisy - pure
+    # The SD of the complex noise is signal / 20, split over two channels
+    expected = np.abs(pure[slice(*window)]).mean() / 20 / np.sqrt(2)
+    for channel in (noise.real, noise.imag):
+        np.testing.assert_allclose(channel.std(), expected, rtol=0.01)
+        assert abs(channel.mean()) < 0.01 * expected
+        assert abs(np.corrcoef(channel[1:], channel[:-1])[0, 1]) < 0.01
+    assert abs(np.corrcoef(noise.real, noise.imag)[0, 1]) < 0.01
+    snr = pyAMARES.fidSNR(noisy, indsignal=window, pts_noise=n)
+    np.testing.assert_allclose(snr, 20, rtol=0.01)
+
+
+def test_fidsnr_uses_its_windows():
+    fid = np.array([100, 100, 4, 4, 50, 50, 1, -1, 1, -1], dtype=complex)
+    assert pyAMARES.fidSNR(fid, indsignal=(2, 4), pts_noise=4) == 4
+
+
+def test_crlb_without_links_between_peaks(fid):
+    """The CRLBs treated the fixed g as unknown if no parameters were linked."""
+    result = fit(init(fid), method="leastsq")
+    vary = result.resultpd["vary"].to_numpy()
+    # The standard error of lmfit only includes the parameters that were fitted. Use
+    # resultpd, because the sd columns of the other tables can be filled in from the CRLB.
+    std = result.resultpd["std"].to_numpy(dtype=float)
+    assert vary.sum() == 8 and np.all(std[vary] > 0)
+    np.testing.assert_allclose(result.crlb[vary], std[vary], rtol=0.05)
+    np.testing.assert_array_equal(result.crlb[~vary], 0)
+
+
+def make_params(**parameters):
+    from lmfit import Parameters
+
+    params = Parameters()
+    for name, options in parameters.items():
+        params.add(name, **options)
+    return params
+
+
+def pmatrix_and_numerical(params):
+    """The P-matrix, and the same derivatives from small changes of the lmfit parameters"""
+    from pyAMARES.util.crlb import create_pmatrix
+
+    def changed(name, step):
+        new = params.copy()
+        new[name].value += step
+        return np.array([p.value for p in new.values()])
+
+    step = 1e-5
+    numerical = [
+        (changed(name, step) - changed(name, -step)) / (2 * step)
+        for name in params
+        if params[name].vary
+    ]
+    pmatrix = create_pmatrix(pyAMARES.parameters_to_dataframe(params))
+    return pmatrix, np.array(numerical).T
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        {},
+        # After a link to a fixed or a linked parameter, links were assigned to the wrong one
+        {"c": "fixed/2", "d": "a/2", "e": "d*3", "f": "b", "g": "10-e"},
+        {"c": "(a + 1) / 2", "d": "a+b", "e": "a+a", "f": "2.5e-3*a", "g": "3"},
+        {"c": "a**2", "d": "1/a", "e": "a*b", "f": "-c**0.5"},
+        {"c": "fixed**2", "d": "1/fixed", "e": "c*a"},
+        {"E": "a/2", "c": "E*3"},  # sympy reads E as a constant
+        {"Integer": "b", "c": "a/2"},  # sympy uses this name for numbers
+    ],
+)
+def test_pmatrix_matches_numerical_derivatives(links):
+    params = make_params(
+        fixed=dict(value=2.0, vary=False),
+        a=dict(value=2.5),
+        b=dict(value=5.0),
+        **{name: dict(expr=expr) for name, expr in links.items()},
+    )
+    pmatrix, numerical = pmatrix_and_numerical(params)
+    assert pmatrix.shape == (3 + len(links), 2)
+    np.testing.assert_allclose(pmatrix, numerical, atol=1e-7)
+
+
+def test_pmatrix_of_clipped_links():
+    """The slope of a link was used even if a bound kept the parameter constant."""
+    params = make_params(
+        a=dict(value=2.0),
+        above=dict(expr="a*3", max=5),
+        below=dict(expr="a-3", min=0),
+        after_clipped=dict(expr="above/2"),
+        inside=dict(expr="a/2", min=0, max=5),
+        clipped_last=dict(expr="inside*3", max=2),
+    )
+    pmatrix, numerical = pmatrix_and_numerical(params)
+    np.testing.assert_allclose(numerical.ravel(), [1, 0, 0, 0, 0.5, 0], atol=1e-7)
+    np.testing.assert_allclose(pmatrix, numerical, atol=1e-7)
+
+
+def test_pmatrix_of_links_exactly_at_a_bound():
+    """Peaks that share a parameter are still linked if it reaches their common bound."""
+    from pyAMARES.util.crlb import create_pmatrix
+
+    params = make_params(
+        a=dict(value=5.0, min=0, max=5), b=dict(expr="a", min=0, max=5)
+    )
+    for value, expected in (
+        (5.0, 1),
+        (np.nextafter(5.0, 6), 1),  # Only a rounding error
+        (5.001, 0),
+    ):
+        table = pyAMARES.parameters_to_dataframe(params)
+        table.loc[0, "value"] = value
+        np.testing.assert_array_equal(create_pmatrix(table), [[1], [expected]])
+
+
+def test_pmatrix_ignores_missing_values_in_other_columns():
+    """A missing value in any column assigned the next links to the wrong parameter."""
+    from pyAMARES.util.crlb import create_pmatrix
+
+    params = make_params(a=dict(value=2.0), b=dict(expr="a/2"), c=dict(expr="3*a"))
+    table = pyAMARES.parameters_to_dataframe(params)
+    table["stderr"] = [1, np.nan, 1]
+    np.testing.assert_allclose(create_pmatrix(table), [[1], [0.5], [3]])
+
+
+@pytest.mark.parametrize(
+    "expr", ["sinc(a)", "a if flag else 3*a", "a if a > 1 else 1", "a % 2", "pi*a"]
+)
+def test_pmatrix_names_the_link_it_cannot_use(expr):
+    """sympy and lmfit disagree about some of these, so the CRLBs would be wrong."""
+    from pyAMARES.util.crlb import create_pmatrix
+
+    params = make_params(
+        a=dict(value=2.5), flag=dict(value=0, vary=False), b=dict(expr=expr)
+    )
+    with pytest.raises(ValueError, match=re.escape(f"b={expr}.")):
+        create_pmatrix(pyAMARES.parameters_to_dataframe(params))
+
+
+def test_crlb_of_a_link():
+    """Two amplitudes, a and a/2, that are each measured with a noise SD of 1"""
+    from pyAMARES.util.crlb import calculateCRB, create_pmatrix
+
+    params = make_params(a=dict(value=2.0), b=dict(expr="a/2"))
+    pmatrix = create_pmatrix(pyAMARES.parameters_to_dataframe(params))
+    jacobian = np.zeros((4, 2))
+    jacobian[::2] = np.eye(2)
+    sd = 1 / np.sqrt(1 + 0.5**2)
+    np.testing.assert_allclose(calculateCRB(jacobian, 1.0, pmatrix), [sd, sd / 2])
+
+
+def test_crlb_with_all_parameters_fixed(fid):
+    fid_parameters = init(fid)
+    params = fid_parameters.initialParams.copy()
+    for param in params.values():
+        param.vary = False
+    result = fit(fid_parameters, params=params, method="leastsq")
+    np.testing.assert_array_equal(result.crlb, np.zeros(10))
+    from pyAMARES.util.crlb import calculateCRB
+
+    assert not calculateCRB(np.eye(4, 2), 1.0, np.empty((2, 0)), cond=True)
 
 
 # Creates a file called "marker" in the working directory if it is ever run as Python code

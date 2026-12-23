@@ -350,21 +350,27 @@ def fidSNR(fid, indsignal=(0, 10), pts_noise=200):
 
 def add_noise_FID(purefid, snr_target, indsignal=(0, 10), pts_noise=200):
     """
-    Adds Gaussian white noise to a pure FID signal to achieve a target SNR
+    Adds complex Gaussian white noise to a pure FID signal to achieve a target SNR
+
+    The real and imaginary parts get independent noise with the same standard deviation.
 
     Args:
         purefid (numpy.ndarray): simulated pure FID signal
-        snr_target (float): The target SNR for noisy FID
-        indsignal (tuple, optional) and pts_noise (int, optional): See ``fidSNR``
+        snr_target (float): The mean magnitude of ``purefid`` within ``indsignal``, divided by the
+          standard deviation of the complex noise. The SNR measured by ``fidSNR`` is higher if the
+          SNR is low, and lower if the FID has not decayed at its end.
+        indsignal (tuple, optional): See ``fidSNR``
+        pts_noise (int, optional): Not used. It only matters for measuring the SNR with ``fidSNR``.
 
     Returns:
         numpy.ndarray: The FID signal array with added Gaussian white noise, aiming for the specified target SNR.
     """
     s1, s2 = indsignal
     signal_p = np.mean(np.abs(purefid[s1:s2]))
-    noise_std = signal_p / snr_target
-    noise = np.random.normal(0, noise_std, purefid.shape)
-    noisy_fid = purefid + noise
+    # fidSNR uses the SD of the complex noise, which is sqrt(2) times the SD per channel
+    noise_std = signal_p / snr_target / np.sqrt(2)
+    noise_real, noise_imag = np.random.normal(0, noise_std, (2, *purefid.shape))
+    noisy_fid = purefid + noise_real + 1j * noise_imag
     return noisy_fid
 
 
@@ -396,8 +402,8 @@ def simulate_fid(
           (s1, s2) of the signal region used to calculate the mean signal amplitude.
           Defaults to (0, 10). Sometimes the first bad points may be excluded from
           the SNR calculation.
-        pts_noise (int, optional): The number of noisy points in an FID. There
-          should be no signal in this region.
+        pts_noise (int, optional): The number of points at the end of the FID used to measure
+          the SNR shown in the preview. It does not change the simulated noise.
         preview (bool, optional): If True, plots the FTed simulated FID signal.
           Defaults to False.
         extra_line_broadening (float, optional): Additional line broadening in Hz to apply to the simulated FID.

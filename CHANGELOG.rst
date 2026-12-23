@@ -1,6 +1,16 @@
 Latest Changes
 --------------
 
+v0.3.39dev
+~~~~~~~~~~
+
+**Fixed**
+  - ``add_noise_FID``, and so ``simulate_fid`` with an ``snr_target``, adds noise to both the real and the imaginary part of the FID. It only added noise to the real part. The total noise is unchanged, so the SNR measured by ``fidSNR`` still matches ``snr_target``, but simulated FIDs and the results of fitting them differ from earlier versions.
+  - The CRLBs no longer treat fixed parameters, such as ``g`` with the default ``g_global=0.0``, as unknown if no parameters are linked in the prior knowledge or after ``HSVDinitializer`` without prior knowledge. These CRLBs were too large, by about 25% for the two peaks in the HSVD tutorial.
+  - ``create_pmatrix`` assigns every link to the right parameter if some parameters are linked to a fixed parameter, or to a parameter that is linked itself. The CRLBs were wrong in this case.
+  - The CRLBs treat a linked parameter as constant if it is clipped to its own bound, and a warning shows which one. In the 31P brain examples, this happens to an outer line of an ATP multiplet if the spectrum is shifted by a few Hz. The CRLBs of the BATP and GATP frequencies were then too small.
+  - Links can contain spaces, parentheses, powers and more than one parameter, e.g. ``(ak_A + ak_B) / 2``. The fit failed when its CRLBs were calculated. Links with functions or conditions still fail, but now the error shows the link.
+
 v0.3.38dev
 ~~~~~~~~~~
 
