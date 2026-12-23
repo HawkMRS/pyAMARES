@@ -351,3 +351,38 @@ def test_valid_bounds(tmp_path, cell, expected):
 def test_initial_value_expressions(expr, expected):
     row = pd.Series({"A": -5.0, "B": 3.0})
     assert evaluate_expression_with_units(expr, row, 120.0) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("has_std", [True, False])
+def test_crlb_of_flipped_phase(has_std):
+    """CRLB(phase%) and the sd from the CRLB used the phase before it was flipped."""
+    from pyAMARES.util.report import report_amares
+
+    params = init(None).initialParams
+    params["ak_Peak_A"].set(value=-10, min=-20)
+    params["phi_Peak_A"].value = 0.2
+    result = fit(init(make_fid(params)), params=params, method="leastsq")
+    if not has_std:
+        for param in result.fittedParams.values():
+            param.stderr = None
+        quiet(report_amares, result.fittedParams, result)
+    table = result.result_multiplets
+    phase = table["phase(deg)"]
+    np.testing.assert_allclose(phase["Peak_A"], np.rad2deg(0.2) - 180, atol=2)
+    crlb = np.rad2deg(result.crlb[[3, 8]])
+    np.testing.assert_allclose(table["CRLB(phase%)"] / 100 * phase.abs(), crlb)
+    np.testing.assert_allclose(table["sd(deg)"], crlb, rtol=0.05)
+    sd_ppm = result.crlb[[1, 6]] / MHZ  # Was negative for negative chemical shifts
+    np.testing.assert_allclose(table["sd(ppm)"], sd_ppm, rtol=0.05)
+
+
+def test_phase_sd_larger_than_phase_bounds(fid):
+    """The sd was wrapped into the bounds, as if it were a phase."""
+    from pyAMARES.util.report import report_amares
+
+    result = fit(init(fid), method="leastsq")
+    for peak in ("Peak_A", "Peak_B"):
+        result.fittedParams[f"phi_{peak}"].set(min=-0.3, max=0.3)
+        result.fittedParams[f"phi_{peak}"].stderr = 0.5
+    quiet(report_amares, result.fittedParams, result)
+    np.testing.assert_allclose(result.result_multiplets["sd(deg)"], np.rad2deg(0.5))

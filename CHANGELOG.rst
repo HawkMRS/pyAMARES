@@ -9,7 +9,10 @@ v0.3.39dev
   - The CRLBs no longer treat fixed parameters, such as ``g`` with the default ``g_global=0.0``, as unknown if no parameters are linked in the prior knowledge or after ``HSVDinitializer`` without prior knowledge. These CRLBs were too large, by about 25% for the two peaks in the HSVD tutorial.
   - ``create_pmatrix`` assigns every link to the right parameter if some parameters are linked to a fixed parameter, or to a parameter that is linked itself. The CRLBs were wrong in this case.
   - The CRLBs treat a linked parameter as constant if it is clipped to its own bound, and a warning shows which one. In the 31P brain examples, this happens to an outer line of an ATP multiplet if the spectrum is shifted by a few Hz. The CRLBs of the BATP and GATP frequencies were then too small.
-  - Links can contain spaces, parentheses, powers and more than one parameter, e.g. ``(ak_A + ak_B) / 2``. The fit failed when its CRLBs were calculated. Links with functions or conditions still fail, but now the error shows the link.
+  - Links that are set in Python with ``Parameter.expr`` can contain spaces, parentheses, powers and more than one parameter, e.g. ``(ak_A + ak_B) / 2``. The fit failed when its CRLBs were calculated. Links with functions or conditions still fail, but now the error shows the link. The links that a prior knowledge file can contain, such as ``BATP/2``, have not changed.
+  - ``CRLB(phase%)`` is relative to the phase in the table. It was relative to the phase before a negative amplitude was made positive, or before the phase was wrapped into its bounds.
+  - If lmfit gives no standard errors, the ``sd`` columns filled in from the CRLBs are correct for flipped peaks, and no longer negative for negative chemical shifts and phases.
+  - ``sd(deg)`` is no longer wrapped into the bounds of the phase, which changed it if it was larger than the bounds.
 
 v0.3.38dev
 ~~~~~~~~~~

@@ -226,6 +226,9 @@ def report_amares(outparams, fid_parameters, verbose=False):
         ].abs()
         result.loc[negative_amplitude, "phase"] += np.pi
 
+    # Flipping or wrapping a phase does not change its CRLB (in rad), only its CRLB(%)
+    phase_crlb = fid_parameters.crlb[resulttable["name"].str.startswith("phi")]
+
     # For poor lmfit fitting, there may not be any sd estimated. Then use CRLB instead
     sd_columns = ["a_sd", "freq_sd", "lw_sd", "phase_sd", "g_std"]
     crlb_columns = [
@@ -239,7 +242,10 @@ def report_amares(outparams, fid_parameters, verbose=False):
     for col, crlb_col, val_col in zip(sd_columns, crlb_columns, val_columns):
         if result[col].isnull().all():
             logger.info(f"{col} is all None, use crlb instead!")
-            result[col] = result[crlb_col] / 100 * result[val_col]
+            if col == "phase_sd":
+                result[col] = phase_crlb
+            else:
+                result[col] = result[crlb_col] / 100 * result[val_col].abs()
 
     result["chem shift"] = result["chem shift"] / MHz
     result["freq_sd"] = result["freq_sd"] / MHz
@@ -260,14 +266,8 @@ def report_amares(outparams, fid_parameters, verbose=False):
         wrap_degrees(val, lo, hi)
         for val, lo, hi in zip(phase_col.to_numpy(dtype=float), peak_min, peak_max)
     ]
-    try:
-        result["phase_sd"] = np.rad2deg(result["phase_sd"])
-        result["phase_sd"] = wrap_degrees(
-            result["phase_sd"], min_deg=min_deg, max_deg=max_deg
-        )
-    except Exception as e:
-        logger.error(f"Caught an error: {e}")
-        result["phase_sd"] = np.nan
+    result["phase_CRLB(%)"] = np.rad2deg(phase_crlb) / result["phase"].abs() * 100
+    result["phase_sd"] = np.rad2deg(result["phase_sd"].astype(float))
     # Change 'g_CRLB(%)' values to NaN where they are 0.0
     result.loc[result["g_CRLB(%)"] == 0.0, "g_CRLB(%)"] = np.nan
     zero_ind = remove_zero_padding(fid_parameters.fid)
