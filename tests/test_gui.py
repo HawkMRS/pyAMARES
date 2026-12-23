@@ -1,460 +1,322 @@
-from unittest.mock import MagicMock, patch
+# tests/test_gui.py
+"""Run the web interface without a browser, using Streamlit's own test tool (AppTest)"""
 
+import io
+import os
+import re
+
+import numpy as np
+import pandas as pd
 import pytest
 
-from pyAMARES.script.amaresfit_gui import main
-
-
-# Create a class to mimic Streamlit's SessionState that supports both dict and attribute access
-class MockSessionState(dict):
-    """Mock for Streamlit's SessionState that allows both dictionary and attribute access"""
-
-    def __getattr__(self, name):
-        if name in self:
-            return self[name]
-        return None
-
-    def __setattr__(self, name, value):
-        self[name] = value
-
-
-class TestDemoMode:
-    @pytest.fixture
-    def mock_streamlit(self):
-        """Mock Streamlit components"""
-        with patch("pyAMARES.script.amaresfit_gui.st") as mock_st:
-            # Create mock columns objects - we need enough for the most complex layout
-            mock_cols = [MagicMock() for _ in range(10)]  # Create 10 mock columns
-
-            # Make columns() return appropriate number of column objects based on input
-            def mock_columns(spec):
-                if isinstance(spec, list):
-                    # Handle list specifications like [3, 1], [4, 2, 2], etc.
-                    return mock_cols[: len(spec)]
-                elif isinstance(spec, int):
-                    # Handle integer specifications like 2, 3, 4, 5, etc.
-                    return mock_cols[:spec]
-                else:
-                    # Default fallback
-                    return mock_cols[:2]
-
-            mock_st.columns.side_effect = mock_columns
-
-            # Set up context managers
-            mock_st.container.return_value.__enter__.return_value = MagicMock()
-            mock_st.expander.return_value.__enter__.return_value = MagicMock()
-            mock_st.spinner.return_value.__enter__.return_value = MagicMock()
-
-            # Initialize session state using our custom class
-            mock_st.session_state = MockSessionState()
-
-            # Mock radio button to return "AMARES Fitting" by default
-            mock_st.radio.return_value = "AMARES Fitting"
-
-            # Create a function that returns appropriate values for different button calls
-            def mock_button(*args, **kwargs):
-                if args[0] == "Try Demo Mode":
-                    return False  # Changed to False to avoid activating demo mode by default
-                elif args[0] == "Exit Demo Mode":
-                    return False
-                elif args[0] == "Start AMARES Fitting":
-                    return False
-                elif args[0] == "Generate Simulated FID":
-                    return False
-                elif args[0] == "Apply Changes":
-                    return False
-                elif args[0] == "Export Modified PK Data":
-                    return False
-                else:
-                    return False
-
-            mock_st.button.side_effect = mock_button
-
-            # Mock other UI elements
-            mock_st.file_uploader.return_value = None
-            mock_st.number_input.return_value = 0.0
-            mock_st.text_input.return_value = ""
-            mock_st.checkbox.return_value = False
-            mock_st.selectbox.return_value = "least_squares"
-            mock_st.slider.return_value = (-20.0, 10.0)
-
-            yield mock_st
-
-    @pytest.fixture
-    def mock_requests(self):
-        """Mock requests to GitHub"""
-        with patch("pyAMARES.script.amaresfit_gui.requests.get") as mock_get:
-            # Set up mock response for GitHub file requests
-            mock_response = MagicMock()
-            mock_response.status_code = 200
-            mock_response.content = b"test_data"
-            mock_get.return_value = mock_response
-
-            yield mock_get
-
-    def test_demo_mode_activation_amares_fitting(self, mock_streamlit, mock_requests):
-        """Test that demo mode is activated correctly for AMARES Fitting mode"""
-        # Set radio to return AMARES Fitting mode
-        mock_streamlit.radio.return_value = "AMARES Fitting"
-
-        # Override button mock to return True for Try Demo Mode
-        def mock_button_demo_active(*args, **kwargs):
-            if args[0] == "Try Demo Mode":
-                return True  # This test specifically tests demo activation
-            else:
-                return False
-
-        mock_streamlit.button.side_effect = mock_button_demo_active
-
-        # Set up BytesIO mock
-        with patch("pyAMARES.script.amaresfit_gui.BytesIO") as mock_bytesio:
-            mock_file = MagicMock()
-            mock_file.name = "demo_fid.txt"
-            mock_bytesio.return_value = mock_file
-
-            # Prevent actual pyAMARES calls
-            with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-                mock_pyamares.__version__ = "0.0.0"  # null version id for test
-                # Patch tempfile to avoid file operations
-                with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                    # Patch os.path functions
-                    with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                        # Patch display_editable_pk to avoid errors
-                        with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                            # Call main function
-                            main()
-
-                            # Verify session state is set correctly
-                            assert "demo_mode" in mock_streamlit.session_state
-                            assert mock_streamlit.session_state["demo_mode"] is True
-
-                            # Verify success message was displayed for AMARES mode
-                            mock_streamlit.success.assert_any_call(
-                                "Demo mode activated! Example FID and Prior Knowledge files will be loaded automatically."
-                            )
-
-                            # Verify rerun was called to apply the demo mode
-                            mock_streamlit.rerun.assert_called_once()
-
-    def test_demo_mode_activation_simulation_mode(self, mock_streamlit, mock_requests):
-        """Test that demo mode is activated correctly for FID Simulation mode"""
-        # Set radio to return FID Simulation mode
-        mock_streamlit.radio.return_value = "Simple FID Simulation"
-
-        # Override button mock to return True for Try Demo Mode
-        def mock_button_demo_active(*args, **kwargs):
-            if args[0] == "Try Demo Mode":
-                return True  # This test specifically tests demo activation
-            else:
-                return False
-
-        mock_streamlit.button.side_effect = mock_button_demo_active
-
-        # Set up BytesIO mock
-        with patch("pyAMARES.script.amaresfit_gui.BytesIO") as mock_bytesio:
-            mock_file = MagicMock()
-            mock_file.name = "demo_pk.csv"
-            mock_bytesio.return_value = mock_file
-
-            # Prevent actual pyAMARES calls
-            with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-                mock_pyamares.__version__ = "0.0.0"  # null version id for test
-                # Patch tempfile to avoid file operations
-                with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                    # Patch os.path functions
-                    with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                        # Patch display_editable_pk to avoid errors
-                        with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                            # Call main function
-                            main()
-
-                            # Verify session state is set correctly
-                            assert "demo_mode" in mock_streamlit.session_state
-                            assert mock_streamlit.session_state["demo_mode"] is True
-
-                            # Verify success message was displayed for simulation mode
-                            mock_streamlit.success.assert_any_call(
-                                "Demo mode activated! Example Prior Knowledge file will be loaded automatically for simulation."
-                            )
-
-                            # Verify rerun was called to apply the demo mode
-                            mock_streamlit.rerun.assert_called_once()
-
-    def test_demo_files_loading_amares_mode(self, mock_streamlit, mock_requests):
-        """Test that demo files are loaded from GitHub when in demo mode for AMARES fitting"""
-        # Set session state to demo mode and AMARES fitting mode
-        mock_streamlit.session_state = MockSessionState({"demo_mode": True})
-        mock_streamlit.radio.return_value = "AMARES Fitting"
-
-        # Set up BytesIO mock
-        with patch("pyAMARES.script.amaresfit_gui.BytesIO") as mock_bytesio:
-            mock_fid_file = MagicMock()
-            mock_fid_file.name = "demo_fid.txt"
-            mock_pk_file = MagicMock()
-            mock_pk_file.name = "demo_pk.csv"
-            # Make sure BytesIO returns the appropriate mock file
-            mock_bytesio.side_effect = [mock_pk_file, mock_fid_file]
-
-            # Prevent actual pyAMARES calls and file processing
-            with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-                mock_pyamares.__version__ = "0.0.0"  # null version id for test
-                # Patch tempfile to avoid file operations
-                with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                    # Patch os.path functions
-                    with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                        # Patch display_editable_pk function
-                        with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                            # Make sure file uploaders return None (no user uploads)
-                            mock_streamlit.file_uploader.return_value = None
-
-                            # Call main function
-                            main()
-
-                            # Verify GitHub requests were made for demo files
-                            expected_fid_url = "https://raw.githubusercontent.com/HawkMRS/pyAMARES/main/pyAMARES/examples/fid.txt"
-                            expected_pk_url = "https://raw.githubusercontent.com/HawkMRS/pyAMARES/main/pyAMARES/examples/example_human_brain_31P_7T.csv"
-
-                            mock_requests.assert_any_call(expected_fid_url)
-                            mock_requests.assert_any_call(expected_pk_url)
-
-                            # Verify info messages about demo files
-                            mock_streamlit.info.assert_any_call(
-                                "Using demo FID file: demo_fid.txt"
-                            )
-                            mock_streamlit.info.assert_any_call(
-                                "Using demo Prior Knowledge file: demo_pk.csv"
-                            )
-
-                            # Verify demo guide expander was created
-                            mock_streamlit.expander.assert_any_call(
-                                "Demo Mode Guide", expanded=True
-                            )
-
-    def test_demo_files_loading_simulation_mode(self, mock_streamlit, mock_requests):
-        """Test that demo files are loaded from GitHub when in demo mode for FID simulation"""
-        # Set session state to demo mode and simulation mode
-        mock_streamlit.session_state = MockSessionState({"demo_mode": True})
-        mock_streamlit.radio.return_value = "Simple FID Simulation"
-
-        # Set up BytesIO mock
-        with patch("pyAMARES.script.amaresfit_gui.BytesIO") as mock_bytesio:
-            mock_pk_file = MagicMock()
-            mock_pk_file.name = "demo_pk.csv"
-            mock_bytesio.return_value = mock_pk_file
-
-            # Prevent actual pyAMARES calls and file processing
-            with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-                mock_pyamares.__version__ = "0.0.0"  # null version id for test
-                # Patch tempfile to avoid file operations
-                with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                    # Patch os.path functions
-                    with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                        # Patch display_editable_pk function
-                        with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                            # Make sure file uploaders return None (no user uploads)
-                            mock_streamlit.file_uploader.return_value = None
-
-                            # Call main function
-                            main()
-
-                            # Verify GitHub request was made for PK file (no FID needed for simulation)
-                            expected_pk_url = "https://raw.githubusercontent.com/HawkMRS/pyAMARES/main/pyAMARES/examples/example_human_brain_31P_7T.csv"
-                            mock_requests.assert_any_call(expected_pk_url)
-
-                            # Verify info message about demo PK file
-                            mock_streamlit.info.assert_any_call(
-                                "Using demo Prior Knowledge file: demo_pk.csv"
-                            )
-
-                            # In simulation mode, should see "FID Simulation Mode" subheader
-                            mock_streamlit.subheader.assert_any_call(
-                                "FID Simulation Mode"
-                            )
-
-    def test_mode_selection_display(self, mock_streamlit, mock_requests):
-        """Test that the mode selection radio button is displayed correctly"""
-        # Set up minimal mocking
-        with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-            mock_pyamares.__version__ = "0.0.0"
-            with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                    with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                        # Call main function
-                        main()
-
-                        # Verify mode selection radio is created (check that radio was called)
-                        assert mock_streamlit.radio.called, (
-                            "Expected radio button to be created"
-                        )
-
-                        # Check that the radio call contains the expected options
-                        radio_calls = mock_streamlit.radio.call_args_list
-                        found_mode_radio = False
-                        for call in radio_calls:
-                            args, kwargs = call
-                            if (
-                                len(args) >= 2
-                                and "AMARES Fitting" in str(args[1])
-                                and "Simple FID Simulation" in str(args[1])
-                            ):
-                                found_mode_radio = True
-                                break
-
-                        assert found_mode_radio, (
-                            f"Expected mode selection radio not found. Radio calls: {radio_calls}"
-                        )
-
-                        # Verify mode header is displayed
-                        mock_streamlit.header.assert_any_call("Mode")
-
-    def test_simulation_mode_ui_elements(self, mock_streamlit, mock_requests):
-        """Test that simulation mode displays the correct UI elements"""
-        # Set to simulation mode
-        mock_streamlit.radio.return_value = "Simple FID Simulation"
-
-        with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-            mock_pyamares.__version__ = "0.0.0"
-            with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                    with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                        # Call main function
-                        main()
-
-                        # Should see FID Simulation header
-                        mock_streamlit.header.assert_any_call(
-                            "FID Simulation Parameters"
-                        )
-
-                        # Should see simulation mode subheader
-                        mock_streamlit.subheader.assert_any_call("FID Simulation Mode")
-
-                        # Should see info about simulation mode
-                        mock_streamlit.info.assert_any_call(
-                            "**Simulation Mode Active**: Generate synthetic FID data from prior knowledge parameters"
-                        )
-
-                        # Should see Generate Simulated FID button
-                        mock_streamlit.button.assert_any_call(
-                            "Generate Simulated FID", type="primary"
-                        )
-
-    def test_amares_fitting_mode_ui_elements(self, mock_streamlit, mock_requests):
-        """Test that AMARES fitting mode displays the correct UI elements"""
-        # Set to AMARES fitting mode (default)
-        mock_streamlit.radio.return_value = "AMARES Fitting"
-
-        # Ensure demo mode is NOT active by resetting session state
-        mock_streamlit.session_state = MockSessionState()
-
-        # Ensure file_uploader returns None to trigger the info message
-        mock_streamlit.file_uploader.return_value = None
-
-        with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-            mock_pyamares.__version__ = "0.0.0"
-            with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                    with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                        # Call main function
-                        main()
-
-                        # Should see Basic Fitting Parameters header
-                        mock_streamlit.header.assert_any_call(
-                            "Basic Fitting Parameters"
-                        )
-
-                        # Should see FID Data subheader
-                        mock_streamlit.subheader.assert_any_call("FID Data")
-
-                        # Should see some info message (could be about uploading or about pyAMARES)
-                        assert mock_streamlit.info.called, (
-                            "Expected some info message to be displayed"
-                        )
-
-
-class TestParameterValidation:
-    """Test parameter validation and edge cases"""
-
-    @pytest.fixture
-    def mock_streamlit_basic(self):
-        """Basic streamlit mock for parameter testing"""
-        with patch("pyAMARES.script.amaresfit_gui.st") as mock_st:
-            # Create mock columns
-            mock_cols = [MagicMock() for _ in range(10)]
-            mock_st.columns.side_effect = (
-                lambda spec: mock_cols[:spec]
-                if isinstance(spec, int)
-                else mock_cols[: len(spec)]
-            )
-
-            # Basic mocks
-            mock_st.container.return_value.__enter__.return_value = MagicMock()
-            mock_st.expander.return_value.__enter__.return_value = MagicMock()
-            mock_st.session_state = MockSessionState()
-            mock_st.radio.return_value = "AMARES Fitting"
-
-            # Create a function that returns appropriate values for different button calls
-            def mock_button(*args, **kwargs):
-                if args[0] == "Try Demo Mode":
-                    return False  # Don't activate demo mode by default
-                else:
-                    return False
-
-            mock_st.button.side_effect = mock_button
-            mock_st.file_uploader.return_value = None
-            mock_st.number_input.return_value = 0.0
-            mock_st.text_input.return_value = ""
-            mock_st.checkbox.return_value = False
-            mock_st.selectbox.return_value = "least_squares"
-
-            yield mock_st
-
-    def test_basic_fid_parameters_display(self, mock_streamlit_basic):
-        """Test that basic FID parameters are displayed correctly"""
-        with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-            mock_pyamares.__version__ = "0.0.0"
-            with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                    with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                        # Call main function
-                        main()
-
-                        # Verify Basic FID Parameters header
-                        mock_streamlit_basic.header.assert_any_call(
-                            "Basic FID Parameters"
-                        )
-
-                        # Check that number inputs for basic parameters are created
-                        # Get all the first arguments (labels) from number_input calls
-                        number_input_calls = []
-                        for call in mock_streamlit_basic.number_input.call_args_list:
-                            if call[0]:  # if there are positional arguments
-                                number_input_calls.append(
-                                    str(call[0][0])
-                                )  # Convert to string for safety
-
-                        # Check for the exact text used in the GUI
-                        assert any(
-                            "Field strength (MHz)" in call
-                            for call in number_input_calls
-                        )
-                        assert any(
-                            "Spectral width (Hz)" in call for call in number_input_calls
-                        )
-                        assert any(
-                            "Dead time (seconds)" in call for call in number_input_calls
-                        )
-
-    def test_advanced_options_expander(self, mock_streamlit_basic):
-        """Test that advanced options expander is created"""
-        with patch("pyAMARES.script.amaresfit_gui.pyAMARES") as mock_pyamares:
-            mock_pyamares.__version__ = "0.0.0"
-            with patch("pyAMARES.script.amaresfit_gui.tempfile"):
-                with patch("pyAMARES.script.amaresfit_gui.os.path"):
-                    with patch("pyAMARES.script.amaresfit_gui.display_editable_pk"):
-                        # Call main function
-                        main()
-
-                        # Verify Advanced Options expander is created
-                        mock_streamlit_basic.expander.assert_any_call(
-                            "Advanced Options", expanded=False
-                        )
+pytest.importorskip("streamlit", minversion="1.56.0")
+
+from streamlit.testing.v1 import AppTest  # noqa: E402
+
+import pyAMARES  # noqa: E402
+from pyAMARES.script import amaresfit_gui as gui  # noqa: E402
+
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+with open(os.path.join(CURRENT_DIR, "singlet.csv"), "rb") as f:
+    SINGLET = f.read()
+
+
+def start(mode="AMARES Fitting", demo=False):
+    at = AppTest.from_file(gui.__file__, default_timeout=120).run()
+    if mode != "AMARES Fitting":
+        at.radio[0].set_value(mode).run()
+    if demo:
+        click(at, "Try Demo Mode")
+    check(at)
+    return at
+
+
+def start_simulation(pk=SINGLET, sim_mode="Single FID", snr_key="single_snr", snr=0.0):
+    at = start("Simple FID Simulation")
+    by_label(at.radio, "Simulation Mode").set_value(sim_mode)
+    upload_pk(at, "pk.csv", pk)
+    at.number_input(key=snr_key).set_value(snr).run()
+    check(at)
+    return at
+
+
+def by_label(elements, label):
+    return next(e for e in elements if e.label == label)
+
+
+def click(at, label):
+    return by_label(at.button, label).click().run()
+
+
+def upload_pk(at, name, data, mime="text/csv"):
+    return at.file_uploader(key="pk_file").set_value((name, data, mime)).run()
+
+
+def upload_fid(at, fid):
+    buffer = io.BytesIO()
+    np.save(buffer, fid)
+    fid_file = ("fid.npy", buffer.getvalue(), "application/octet-stream")
+    return at.file_uploader(key="analysis_fid").set_value(fid_file).run()
+
+
+def edit_peak_a_amplitude(at, value):
+    """Edit the prior knowledge table as a user would, without any further click"""
+    editor = at.data_editor[0]
+    assert editor.value.iloc[1, 0] == "amplitude"
+    at.session_state[editor.key] = {
+        "edited_rows": {1: {"Peak_A": value}},
+        "added_rows": [],
+        "deleted_rows": [],
+    }
+
+
+def check(at):
+    assert [e.message for e in at.exception] == []
+    assert [e.value for e in at.error] == []
+
+
+def result_file(at, result, extension):
+    files = at.session_state[result]["files"]
+    return next(data for _, name, data, _ in files if name.endswith(extension))
+
+
+def result_table(at):
+    return pd.read_csv(io.StringIO(result_file(at, "fit_result", ".csv")), index_col=0)
+
+
+def simulated_fid(at):
+    check(at)
+    return np.load(io.BytesIO(result_file(at, "sim_result", ".npy")))
+
+
+def library_params(pk, tmp_path):
+    pk_path = tmp_path / "library.csv"
+    pk_path.write_bytes(pk)
+    return pyAMARES.initialize_FID(
+        fid=None, priorknowledgefile=str(pk_path), MHz=120.0, sw=10000.0
+    ).initialParams
+
+
+def library_fid(pk, tmp_path):
+    """The noise-free FID according to the library"""
+    return pyAMARES.kernel.fid.simulate_fid(
+        library_params(pk, tmp_path),
+        MHz=120.0,
+        sw=10000.0,
+        deadtime=0.0,
+        fid_len=1024,
+        snr_target=None,
+    )
+
+
+def test_demo_mode_sets_and_resets_the_dead_time():
+    at = start()
+    assert at.number_input(key="shared_deadtime").value == 0.0
+    click(at, "Try Demo Mode")
+    assert at.number_input(key="shared_deadtime").value == 300e-6
+    assert len(at.data_editor) == 1
+    click(at, "Exit Demo Mode")
+    assert at.number_input(key="shared_deadtime").value == 0.0
+    assert len(at.data_editor) == 0
+
+
+def test_demo_fit_matches_the_library():
+    at = start(demo=True)
+    click(at, "Start AMARES Fitting")
+    check(at)
+
+    examples = os.path.join(os.path.dirname(pyAMARES.__file__), "examples")
+    fid_parameters = pyAMARES.initialize_FID(
+        pyAMARES.readmrs(os.path.join(examples, "fid.txt")),
+        priorknowledgefile=os.path.join(examples, "example_human_brain_31P_7T.csv"),
+        MHz=120.0,
+        sw=10000.0,
+        deadtime=300e-6,
+    )
+    expected = pyAMARES.fitAMARES(
+        fid_parameters,
+        fid_parameters.initialParams,
+        method="least_squares",
+        initialize_with_lm=True,
+        ifplot=False,
+        inplace=False,
+    ).result_sum
+    table = result_table(at)
+    assert list(table.index) == list(expected.index)
+    numeric = expected.select_dtypes("number").columns
+    assert len(numeric) >= 5
+    np.testing.assert_allclose(table[numeric], expected[numeric], rtol=1e-6)
+
+    # The results stay after another interaction, and are marked once inputs change
+    at.run()
+    check(at)
+    assert len(at.dataframe) == 2  # prior knowledge and results
+    assert len(at.warning) == 0
+    at.number_input(key="shared_mhz").set_value(121.0).run()
+    assert len(at.dataframe) == 2
+    assert "inputs have changed" in at.warning[0].value
+
+
+def test_fit_with_one_peak(tmp_path):
+    # There is no result_sum if there is only one peak
+    pk = pd.read_csv(io.BytesIO(SINGLET), skiprows=1)[["Index", "Peak_A"]]
+    pk = pk.to_csv(index=False).encode()
+    at = start()
+    upload_pk(at, "one_peak.csv", pk)
+    upload_fid(at, library_fid(pk, tmp_path))
+    click(at, "Start AMARES Fitting")
+    check(at)
+    np.testing.assert_allclose(result_table(at)["amplitude"], [10.0], rtol=1e-3)
+
+
+def test_fit_with_hsvd_and_no_prior_knowledge(tmp_path):
+    at = start()
+    upload_fid(at, library_fid(SINGLET, tmp_path))
+    click(at, "Start AMARES Fitting")
+    assert "Please upload a Prior Knowledge file" in at.error[0].value
+    by_label(at.checkbox, "Use HSVD for initial parameters").check().run()
+    by_label(at.number_input, "Number of components for HSVD").set_value(2).run()
+    click(at, "Start AMARES Fitting")
+    check(at)
+    amplitudes = sorted(result_table(at)["amplitude"])
+    np.testing.assert_allclose(amplitudes, [8.0, 10.0], rtol=1e-2)
+
+
+@pytest.mark.parametrize("use_pk_g", [False, True])
+def test_g_from_prior_knowledge(tmp_path, monkeypatch, use_pk_g):
+    at = start()
+    upload_pk(at, "pk.csv", SINGLET)
+    upload_fid(at, library_fid(SINGLET, tmp_path))
+    at.checkbox(key="use_pk_g").set_value(use_pk_g).run()
+    calls = {}
+    original = pyAMARES.initialize_FID
+
+    def spy(*args, **kwargs):
+        calls.update(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(pyAMARES, "initialize_FID", spy)
+    click(at, "Start AMARES Fitting")
+    check(at)
+    assert (calls["g_global"] is False) == use_pk_g
+
+
+def test_edits_are_used_without_another_click(tmp_path):
+    at = start_simulation()
+    edit_peak_a_amplitude(at, "20")
+    click(at, "Generate Simulated FID")
+    edited = SINGLET.replace(b"amplitude,10,8", b"amplitude,20,8")
+    np.testing.assert_allclose(simulated_fid(at), library_fid(edited, tmp_path))
+
+
+def test_new_file_replaces_the_previous_table(tmp_path):
+    at = start_simulation()
+    edit_peak_a_amplitude(at, "20")
+    click(at, "Generate Simulated FID")
+    second = SINGLET.replace(b"amplitude,10,8", b"amplitude,3,4")
+    upload_pk(at, "second.csv", second)
+    click(at, "Generate Simulated FID")
+    np.testing.assert_allclose(simulated_fid(at), library_fid(second, tmp_path))
+
+
+def test_excel_gives_the_same_result_as_csv(tmp_path):
+    pytest.importorskip("openpyxl")
+
+    # Excel files have numbers in the cells, here below a comment row
+    def to_number(cell):
+        return float(cell) if re.fullmatch(r"-?\d+", str(cell)) else cell
+
+    table = pd.read_csv(io.BytesIO(SINGLET), skiprows=1)
+    table = table.apply(lambda column: column.astype(object).map(to_number))
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        table.to_excel(writer, index=False, startrow=1)
+        writer.sheets["Sheet1"]["A1"] = "# a comment"
+    at = start_simulation()
+    upload_pk(at, "pk.xlsx", buffer.getvalue(), XLSX)
+    click(at, "Generate Simulated FID")
+    np.testing.assert_allclose(simulated_fid(at), library_fid(SINGLET, tmp_path))
+
+
+def test_prior_knowledge_cannot_run_code(tmp_path):
+    target = tmp_path / "created_by_prior_knowledge"
+    attack = f"\"(open('{target}','w').write('x'),1)\"".encode()
+    pk = SINGLET.replace(b'amplitude,"(0, "', b"amplitude," + attack)
+    assert attack in pk
+    at = start("Simple FID Simulation")
+    upload_pk(at, "pk.csv", pk)
+    click(at, "Generate Simulated FID")
+    assert len(at.error) == 1
+    assert not target.exists()
+
+
+def test_simulated_files_can_be_read_back(tmp_path):
+    at = start_simulation(snr=20.0)
+    click(at, "Generate Simulated FID")
+    fid = simulated_fid(at)
+    for extension in (".txt", ".mat"):
+        path = tmp_path / f"simulated{extension}"
+        data = result_file(at, "sim_result", extension)
+        path.write_bytes(data.encode() if isinstance(data, str) else data)
+        np.testing.assert_allclose(pyAMARES.readmrs(str(path)), fid)
+
+
+def test_batch_simulation_with_perturbation():
+    import matplotlib.pyplot as plt
+
+    figures = plt.get_fignums()
+    at = start_simulation(sim_mode="Batch Simulation", snr_key="batch_snr", snr=20.0)
+    by_label(at.checkbox, "Enable perturbation").check().run()
+    click(at, "Generate Simulated FID")
+    assert simulated_fid(at).shape == (10, 1024)
+    assert len(at.session_state["sim_result"]["plots"]) == 2
+    assert plt.get_fignums() == figures  # all closed
+
+
+@pytest.mark.parametrize(
+    "output, shape",
+    [("Averaged FID (1D)", (1024,)), ("All Transients (2D)", (32, 1024))],
+)
+def test_transients(tmp_path, output, shape):
+    at = start_simulation(sim_mode="Multiple Transients", snr_key="transient_snr")
+    by_label(at.radio, "Choose output format:").set_value(output).run()
+    click(at, "Generate Simulated FID")
+    fid = simulated_fid(at)
+    assert fid.shape == shape
+    # Without noise, every transient and their average equal the single FID
+    expected = np.broadcast_to(library_fid(SINGLET, tmp_path), shape)
+    np.testing.assert_allclose(fid, expected, atol=1e-10)
+
+
+def test_simulation_too_large_for_memory_is_refused():
+    at = start_simulation(sim_mode="Multiple Transients", snr_key="transient_snr")
+    by_label(at.radio, "Choose output format:").set_value("All Transients (2D)")
+    by_label(at.number_input, "Number of transients").set_value(10000)
+    at.number_input(key="sim_fid_len").set_value(8192).run()
+    click(at, "Generate Simulated FID")
+    assert "limit of 200 MB" in at.error[0].value
+
+
+@pytest.mark.parametrize("override", [True, False])
+def test_drift_does_not_change_the_first_point(tmp_path, override):
+    params = library_params(SINGLET, tmp_path)
+    drift, deadtime = 100.0, 300e-6
+    perturbed, _ = gui.perturb_table(
+        params,
+        percentage=0,
+        freq_shift=0,
+        phase_shift=0,
+        extra_freq_drift=drift,
+        deadtime=deadtime,
+        override_constraints=override,
+    )
+    for name in ("Peak_A", "Peak_B"):
+        freq, phi = f"freq_{name}", f"phi_{name}"
+        np.testing.assert_allclose(perturbed[freq].value, params[freq].value + drift)
+        # The phase cancels the drift during the dead time
+        np.testing.assert_allclose(
+            perturbed[phi].value, params[phi].value - 2 * np.pi * drift * deadtime
+        )
+        assert np.isinf(perturbed[phi].max) == override

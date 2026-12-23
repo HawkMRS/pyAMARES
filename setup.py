@@ -76,8 +76,10 @@ ruff_requirements = [
     "pytest",
 ]
 
+# The web interface needs Python 3.10+, the rest of pyAMARES does not
 streamlit_requirements = [
-    "streamlit>=1.24.0",
+    "streamlit>=1.56.0;python_version>='3.10'",
+    "openpyxl",
 ]
 
 

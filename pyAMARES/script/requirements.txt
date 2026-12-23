@@ -1,0 +1,7 @@
+# Dependencies of the web interface on Streamlit Community Cloud, which uses the
+# requirements.txt next to the app before the one in the root of the repository.
+# To run it locally, use this file as well, from the root of the repository.
+streamlit==1.69.0
+openpyxl  # to read prior knowledge in Excel files
+# pyAMARES itself, from this checkout, so the app and the library always match
+.

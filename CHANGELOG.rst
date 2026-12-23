@@ -7,9 +7,25 @@ Web interface (unreleased)
 **Added**
   - Added an ``override_constraints`` option to the simulation mode of the web interface. This allows users to override the constraints defined in the prior knowledge dataset.
   - Added clear indications in the web interface that simulating with target SNR=0 produces a noise-free ideal FID.
+  - Added a "Use g from the prior knowledge" option. The help text described it, but it could not be selected.
+  - Added ``pyAMARES/script/requirements.txt`` for Streamlit Community Cloud, so the web interface no longer needs its own version of the ``requirements.txt`` of the library.
 
 **Fixed**
   - Fixed a bug where frequency drift in the web interface affected the first point phase of the simulated FID.
+  - Edits of the prior knowledge table are used right away. They were ignored without "Apply Changes", and after that they were also used for the next uploaded file.
+  - The demo mode sets the dead time to 300 us. With recent Streamlit versions it stayed at 0.
+  - Results stay on the page after another interaction, and are marked if the inputs have changed since.
+  - Fitting prior knowledge with a single peak no longer fails.
+  - Simulated FIDs in TXT format can be read by ``readmrs``. They were separated by tabs instead of spaces.
+  - Excel prior knowledge files can be read: ``openpyxl`` is now installed with the ``streamlit`` extra.
+  - Figures are closed after use, and two users plotting at the same time cannot get each other's figure.
+
+**Changed**
+  - The web interface needs Streamlit 1.56 and Python 3.10 or higher. The deprecated ``st.components.v1.html`` is no longer used.
+  - The demo files are read from the installed package instead of GitHub.
+  - Simulations of more than 200 MB are refused, because they could exceed the memory of Streamlit Community Cloud.
+  - The frequency drift is disabled without "Enable perturbation". It was silently ignored before.
+  - ``tests/test_gui.py`` runs the real app with Streamlit's ``AppTest`` instead of mocking Streamlit.
 
 v0.3.38dev
 ~~~~~~~~~~

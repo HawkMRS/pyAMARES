@@ -1,128 +1,168 @@
-import base64
+"""
+Streamlit web interface of pyAMARES.
+
+Run it locally with ``streamlit run pyAMARES/script/amaresfit_gui.py``.
+Streamlit Community Cloud installs ``requirements.txt`` from this folder.
+"""
+
+import hashlib
 import io
 import os
-import sys
 import tempfile
+import threading
 from copy import deepcopy
-from io import BytesIO
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import requests
 import streamlit as st
+from loguru import logger
 from scipy.io import savemat
 
 import pyAMARES
 
 st.set_page_config(page_title="PyAMARES Web Interface", layout="wide")
 
+DOCS_URL = "https://pyamares.readthedocs.io/en/dev"
+EXAMPLES_DIR = os.path.join(os.path.dirname(pyAMARES.__file__), "examples")
+DEMO_FID = "fid.txt"
+DEMO_PK = "example_human_brain_31P_7T.csv"
 
-def apply_custom_css():
-    """Apply custom CSS styling for better appearance"""
-    st.markdown(
-        """
-    <style>
-    /* Style for parameter sections */
-    .parameter-section {
-        background-color: #f8f9fa;
-        padding: 15px;
-        border-radius: 10px;
-        margin-bottom: 15px;
-    }
-    </style>
-    """,
-        unsafe_allow_html=True,
-    )
+# The basic FID parameters, and their values for the demo data (31P at 7T)
+DEFAULT_FID_PARAMETERS = {
+    "shared_mhz": 120.0,
+    "shared_sw": 10000.0,
+    "shared_deadtime": 0.0,
+}
+DEMO_FID_PARAMETERS = {
+    "shared_mhz": 120.0,
+    "shared_sw": 10000.0,
+    "shared_deadtime": 300e-6,
+}
 
-
-def get_download_link(file_path, link_text):
-    """Generate a download link for a file"""
-    with open(file_path, "rb") as f:
-        data = f.read()
-    b64 = base64.b64encode(data).decode()
-    href = f'<a href="data:file/csv;base64,{b64}" download="{os.path.basename(file_path)}">{link_text}</a>'
-    return href
+# Largest 2D array to simulate. It is held in memory about three times (array, NPY
+# and MAT), and Streamlit Community Cloud stops an app that uses more than 2.7 GB.
+MAX_SIMULATION_MB = 200
 
 
-def get_download_link_data(data, filename, link_text):
-    """Generate a download link for data"""
-    b64 = base64.b64encode(data).decode()
-    return f'<a href="data:file/csv;base64,{b64}" download="{filename}">{link_text}</a>'
+@st.cache_resource
+def get_plot_lock():
+    """
+    One lock for all sessions. pyplot has a single "current figure" per process, so
+    two users plotting at the same time could otherwise get each other's figure.
+    """
+    return threading.Lock()
 
 
-def display_editable_pk(pk_file):
-    """Display and allow editing of the prior knowledge file (filter any line with #)"""
+def read_example(filename):
+    """Read an example file that is installed with pyAMARES"""
+    with open(os.path.join(EXAMPLES_DIR, filename), "rb") as f:
+        return f.read()
+
+
+def read_prior_knowledge(filename, data):
+    """
+    Read a prior knowledge file into a dataframe, without its comment rows
+
+    Args:
+        filename (str): Name of the file. Its extension selects the format (CSV or XLSX).
+        data (bytes): Content of the file.
+
+    Returns:
+        pandas.DataFrame: The prior knowledge table, with the row names as first column.
+    """
+    if filename.lower().endswith(".xlsx"):
+        df = pd.read_excel(io.BytesIO(data), sheet_name=0, comment="#")
+        # Through CSV, so that both formats give the same column types
+        text = df.dropna(how="all").to_csv(index=False)
+    else:
+        lines = data.decode("utf-8-sig").splitlines()
+        text = "\n".join(line for line in lines if "#" not in line)
+    return pd.read_csv(io.StringIO(text))
+
+
+def edit_prior_knowledge(filename, data):
+    """
+    Show the prior knowledge file in an editable table
+
+    Returns:
+        str or None: The table as shown, including any edits, in CSV format.
+          None if the file cannot be read.
+    """
     try:
-        if pk_file.name.endswith(".csv"):
-            # Read the raw content first
-            content = pk_file.getvalue().decode("utf-8")
-            # Filter out any line containing #
-            lines = content.split("\n")
-            cleaned_lines = [line for line in lines if "#" not in line]
-            cleaned_content = "\n".join(cleaned_lines)
-            # Now read with pandas
-            df = pd.read_csv(io.StringIO(cleaned_content))
-        elif pk_file.name.endswith(".xlsx"):
-            df = pd.read_excel(pk_file)
-            # For Excel files, still need to clean afterwards
-            df = clean_dataframe(df)
-
-        # Display the editable dataframe using st.data_editor
-        st.write("Prior Knowledge File Content (Editable):")
-        st.info(
-            "Note: Comment rows (containing #) are automatically filtered out and won't be shown in the editor."
-        )
-
-        # Use data_editor with the configuration
-        updated_df = st.data_editor(
-            df,
-            column_config=None,
-            num_rows="dynamic",
-            height=400,
-            key="pk_editor",
-        )
-
-        # Add buttons to save changes or export
-        col1, col2 = st.columns(2)
-        with col1:
-            if st.button("Apply Changes"):
-                st.session_state.pk_dataframe = updated_df
-                st.success("Changes will be used!")
-                return updated_df
-
-        with col2:
-            # Create a download link for the updated data
-            if st.button("Export Modified PK Data"):
-                csv = updated_df.to_csv(index=False)
-                b64 = base64.b64encode(csv.encode()).decode()
-                href = f'<a href="data:file/csv;base64,{b64}" download="modified_pk_data.csv">Download Modified PK Data as CSV</a>'
-                st.markdown(href, unsafe_allow_html=True)
-
-        # Store the dataframe in session state if it doesn't exist yet
-        if "pk_dataframe" not in st.session_state:
-            st.session_state.pk_dataframe = updated_df
-
-        return updated_df
+        df = read_prior_knowledge(filename, data)
     except Exception as e:
-        st.error(f"Error reading file: {str(e)}")
+        st.error(f"Error reading file: {e}")
         return None
 
+    st.write("Prior Knowledge File Content (Editable):")
+    st.info(
+        "Edits are used right away. Comment rows (containing #) are filtered out "
+        "and won't be shown in the editor."
+    )
+    # The key depends on the content, so edits never carry over to another file
+    edited = st.data_editor(
+        df,
+        num_rows="dynamic",
+        height=400,
+        key=f"pk_editor_{hashlib.sha256(data).hexdigest()[:12]}",
+    )
+    pk_csv = edited.to_csv(index=False)
+    st.download_button(
+        "Export Modified PK Data",
+        pk_csv,
+        file_name="modified_pk_data.csv",
+        mime="text/csv",
+        on_click="ignore",
+    )
+    return pk_csv
 
-def clean_dataframe(df):
-    """
-    Clean a dataframe by removing rows where any column contains #
-    (This is mainly for Excel files)
-    """
-    if len(df) > 0:
-        # Create a mask to filter out rows containing # in any column
-        mask = ~df.astype(str).apply(
-            lambda row: row.str.contains("#", na=False).any(), axis=1
+
+def make_signature(*inputs):
+    """Fingerprint of the inputs, to tell whether a result still belongs to them"""
+    return hashlib.sha256(repr(inputs).encode()).hexdigest()
+
+
+def show_downloads(files):
+    """Show one download button for each (label, filename, content, mime type)"""
+    for column, (label, filename, content, mime) in zip(st.columns(len(files)), files):
+        with column:
+            st.download_button(
+                label, content, file_name=filename, mime=mime, on_click="ignore"
+            )
+
+
+def figure_to_png(fig):
+    """Render a figure and close it, which frees its memory"""
+    buffer = io.BytesIO()
+    fig.savefig(buffer, format="png", dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    return buffer.getvalue()
+
+
+def fid_to_files(fid, name, label, ascii_format=True):
+    """Convert an FID to the files offered for download"""
+    files = []
+    if ascii_format:
+        buffer = io.StringIO()
+        # Separated by a space, because pyAMARES.readmrs does not read tabs
+        np.savetxt(
+            buffer,
+            np.column_stack((fid.real, fid.imag)),
+            delimiter=" ",
+            header="Real Imaginary",
         )
-        df = df[mask]
-        df.reset_index(drop=True, inplace=True)
-
-    return df
+        files.append(
+            (f"Download {label} (TXT)", f"{name}.txt", buffer.getvalue(), "text/plain")
+        )
+    buffer = io.BytesIO()
+    np.save(buffer, fid)
+    mime = "application/octet-stream"
+    files.append((f"Download {label} (NPY)", f"{name}.npy", buffer.getvalue(), mime))
+    buffer = io.BytesIO()
+    savemat(buffer, {"fid": fid, "Description": "Simulated FID data from pyAMARES"})
+    files.append((f"Download {label} (MAT)", f"{name}.mat", buffer.getvalue(), mime))
+    return files
 
 
 def perturb_value(value, percentage=5):
@@ -158,7 +198,7 @@ def perturb_table(
         2 * np.pi * extra_freq_drift * deadtime if extra_freq_drift != 0 else 0
     )
     if deadtime_phase_correction != 0:
-        print(
+        logger.debug(
             f"deadtime_freq_phase_correction = {np.rad2deg(deadtime_phase_correction):.3f} degrees"
         )
 
@@ -202,23 +242,6 @@ def perturb_table(
     return params, deltas
 
 
-def save_fid_matlab(fid_data, filename):
-    """Save FID data in MATLAB format using mat73"""
-    try:
-        # Prepare data dictionary for MATLAB
-        matlab_data = {
-            "fid": fid_data,
-            "Description": "Simulated FID data from pyAMARES",
-        }
-
-        # Save using mat73
-        savemat(filename, matlab_data)
-        return True
-    except Exception as e:
-        st.error(f"Error saving MATLAB file: {str(e)}")
-        return False
-
-
 def plot_drift_arrays(ak_arr, dk_arr, freq_arr, phase_arr):
     """Plot 4 drift arrays in a 2x2 grid"""
     fig, axes = plt.subplots(2, 2, figsize=(12, 8))
@@ -245,14 +268,7 @@ def plot_drift_arrays(ak_arr, dk_arr, freq_arr, phase_arr):
         ax.set_ylabel(ylabel)
         ax.grid(True, alpha=0.3)
 
-    plt.tight_layout()
-    return fig
-
-
-def plot_first_point_phase(fidarr):
-    fig = plt.figure(figsize=(10, 6))
-    angle_list = [np.rad2deg(np.angle(x[0])) for x in fidarr]
-    plt.plot(angle_list, "o-")
+    fig.tight_layout()
     return fig
 
 
@@ -283,8 +299,6 @@ def generate_spectrum_preview(
     fig : matplotlib.figure.Figure
         Figure object containing the plots
     """
-    import pyAMARES
-
     # Check if fid is 1D or 2D
     if fid.ndim == 1:
         # 1D case - original behavior
@@ -421,1322 +435,819 @@ def generate_spectrum_preview(
         ax3.grid(True, alpha=0.3)
         ax3.legend()
 
-    plt.tight_layout()
+    fig.tight_layout()
     return fig
+
+
+def run_fit(fid_name, fid_data, pk_csv, output_prefix, settings):
+    """
+    Fit an FID with AMARES
+
+    Args:
+        fid_name (str): Name of the FID file. Its extension selects the format.
+        fid_data (bytes): Content of the FID file.
+        pk_csv (str or None): Prior knowledge in CSV format. Optional with HSVD.
+        output_prefix (str): Prefix of the names of the result files.
+        settings (dict): ``initialize``, the arguments of ``initialize_FID``;
+          ``fit``, the arguments of ``fitAMARES``; ``plot``, the plotting parameters;
+          and ``hsvd_components``, the number of HSVD components or None.
+
+    Returns:
+        dict: The result table, the files to download and the plot in SVG format.
+    """
+    hsvd_components = settings["hsvd_components"]
+    if pk_csv is None and hsvd_components is None:
+        raise ValueError(
+            "Please upload a Prior Knowledge file, or use HSVD for initial parameters."
+        )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        fid_path = os.path.join(temp_dir, "fid" + os.path.splitext(fid_name)[1])
+        with open(fid_path, "wb") as f:
+            f.write(fid_data)
+        pk_path = None
+        if pk_csv is not None:
+            pk_path = os.path.join(temp_dir, "pk.csv")
+            with open(pk_path, "w", encoding="utf-8") as f:
+                f.write(pk_csv)
+
+        fid_parameters = pyAMARES.initialize_FID(
+            pyAMARES.readmrs(fid_path),
+            priorknowledgefile=pk_path,
+            preview=False,
+            **settings["initialize"],
+        )
+        if hsvd_components is None:
+            fitting_parameters = fid_parameters.initialParams
+        else:
+            fitting_parameters = pyAMARES.HSVDinitializer(
+                fid_parameters=fid_parameters,
+                num_of_component=hsvd_components,
+                preview=False,
+            )
+
+        fitted = pyAMARES.fitAMARES(
+            fid_parameters=fid_parameters,
+            fitting_parameters=fitting_parameters,
+            ifplot=False,
+            inplace=False,
+            **settings["fit"],
+        )
+
+        for name, value in settings["plot"].items():
+            setattr(fitted.plotParameters, name, value)
+        svg_path = os.path.join(temp_dir, "fit.svg")
+        with get_plot_lock():
+            pyAMARES.plotAMARES(fid_parameters=fitted, filename=svg_path)
+            plt.close(plt.gcf())
+        with open(svg_path, encoding="utf-8") as f:
+            svg = f.read()
+
+    # There is no sum over multiplets with HSVD, or if there is only one peak
+    if hsvd_components is None and hasattr(fitted, "result_sum"):
+        table = fitted.result_sum
+    else:
+        table = fitted.result_multiplets
+    if hsvd_components is None and fitted.simple_df is not None:
+        shown_table = fitted.simple_df
+    else:
+        shown_table = pyAMARES.highlight_dataframe(fitted.result_multiplets)
+
+    return {
+        "table": shown_table,
+        "svg": svg,
+        "files": [
+            (
+                "Download CSV Results",
+                f"{output_prefix}.csv",
+                table.to_csv(),
+                "text/csv",
+            ),
+            (
+                "Download HTML Report",
+                f"{output_prefix}.html",
+                fitted.styled_df.to_html(),
+                "text/html",
+            ),
+            ("Download SVG Plot", f"{output_prefix}.svg", svg, "image/svg+xml"),
+        ],
+    }
+
+
+def simulate_fids(params, num_fids, freq_drift, perturbation, average, **kwargs):
+    """
+    Simulate one or more FIDs
+
+    Args:
+        params (lmfit.Parameters): The parameters to simulate.
+        num_fids (int): Number of FIDs.
+        freq_drift (float): Frequency drift in Hz from the first to the last FID.
+          It is only applied with ``perturbation``.
+        perturbation (dict or None): Arguments of ``perturb_table``. None simulates
+          every FID with the same parameters.
+        average (bool): If True, return the average of the FIDs.
+        **kwargs: Arguments of ``simulate_fid``.
+
+    Returns:
+        tuple: The FIDs, 1D if there is one FID or if they are averaged and 2D
+          otherwise, and a dict of the parameter changes of each FID.
+    """
+    size_mb = num_fids * kwargs["fid_len"] * 16 / 1e6
+    if not average and size_mb > MAX_SIMULATION_MB:
+        raise ValueError(
+            f"{num_fids} FIDs of {kwargs['fid_len']} points need {size_mb:.0f} MB, more "
+            f"than the limit of {MAX_SIMULATION_MB} MB. Please simulate fewer FIDs or "
+            "points, or choose the averaged output."
+        )
+
+    drift_per_fid = np.linspace(0, freq_drift, num_fids)
+    changes = {name: np.zeros(num_fids) for name in ("ak", "dk", "freq", "phi")}
+    fids = []
+    total = 0
+    progress_bar = st.progress(0.0) if num_fids > 1 else None
+    for i in range(num_fids):
+        fid_params = params
+        if perturbation is not None:
+            fid_params, deltas = perturb_table(
+                params, extra_freq_drift=drift_per_fid[i], **perturbation
+            )
+            for name in changes:
+                changes[name][i] = deltas.get(name, 0.0)
+        fid = pyAMARES.kernel.fid.simulate_fid(fid_params, preview=False, **kwargs)
+        if average:
+            total = total + fid
+        else:
+            fids.append(fid)
+        if progress_bar is not None:
+            progress_bar.progress((i + 1) / num_fids)
+
+    if average:
+        return total / num_fids, changes
+    return (fids[0] if num_fids == 1 else np.array(fids)), changes
+
+
+def run_simulation(pk_csv, filename, sim_mode, average, show_preview, settings):
+    """
+    Simulate FIDs from prior knowledge
+
+    Args:
+        pk_csv (str): Prior knowledge in CSV format.
+        filename (str): Prefix of the names of the output files.
+        sim_mode (str): "Single FID", "Batch Simulation" or "Multiple Transients".
+        average (bool): If True, average the transients.
+        show_preview (bool): If True, plot the simulated spectra.
+        settings (dict): The arguments of ``simulate_fids`` except ``params`` and
+          ``average``.
+
+    Returns:
+        dict: A message, the files to download and the plots in PNG format.
+    """
+    with tempfile.TemporaryDirectory() as temp_dir:
+        pk_path = os.path.join(temp_dir, "pk.csv")
+        with open(pk_path, "w", encoding="utf-8") as f:
+            f.write(pk_csv)
+        params = pyAMARES.initialize_FID(
+            fid=None,
+            priorknowledgefile=pk_path,
+            MHz=settings["MHz"],
+            sw=settings["sw"],
+            preview=False,
+        ).initialParams
+
+    fids, changes = simulate_fids(params, average=average, **settings)
+
+    noise = {"indsignal": settings["indsignal"], "pts_noise": settings["pts_noise"]}
+    num_fids = settings["num_fids"]
+    if sim_mode == "Single FID":
+        message = "Single FID simulation complete!"
+        title = "Preview"
+        files = fid_to_files(fids, filename, "FID")
+    elif sim_mode == "Batch Simulation":
+        message = f"Batch simulation complete! Generated {num_fids} FIDs."
+        title = "Preview of the batch"
+        files = fid_to_files(fids, f"{filename}_batch", "Batch", ascii_format=False)
+    elif average:
+        snr = pyAMARES.fidSNR(fids, **noise)
+        message = f"Averaged {num_fids} transients! Final SNR ≈ {snr:.1f}"
+        title = "Preview of Averaged Spectrum"
+        files = fid_to_files(fids, f"{filename}_averaged", "Averaged FID")
+    else:
+        message = f"Generated {num_fids} transients! Output as 2D array."
+        title = "Preview of All Transients"
+        files = fid_to_files(
+            fids, f"{filename}_transients", "All Transients", ascii_format=False
+        )
+
+    plots = []
+    if show_preview:
+        with get_plot_lock():
+            fig = generate_spectrum_preview(
+                fids,
+                settings["sw"],
+                settings["MHz"],
+                indsignal_start=noise["indsignal"][0],
+                indsignal_end=noise["indsignal"][1],
+                pts_noise=noise["pts_noise"],
+            )
+            plots.append((title, figure_to_png(fig)))
+            if settings["perturbation"] is not None and num_fids > 1:
+                fig = plot_drift_arrays(
+                    changes["ak"], changes["dk"], changes["freq"], changes["phi"]
+                )
+                plots.append(("Perturbed Parameters", figure_to_png(fig)))
+    return {"message": message, "files": files, "plots": plots}
+
+
+def show_outdated_warning(result, signature):
+    if result["signature"] != signature:
+        st.warning(
+            "The inputs have changed. These results belong to the previous inputs, "
+            "run again to update them."
+        )
+
+
+def enter_demo_mode():
+    st.session_state.demo_mode = True
+    st.session_state.update(DEMO_FID_PARAMETERS)
+
+
+def exit_demo_mode():
+    st.session_state.demo_mode = False
+    st.session_state.update(DEFAULT_FID_PARAMETERS)
+    st.session_state.pop("fit_result", None)
+    st.session_state.pop("sim_result", None)
+
+
+def input_file(label, demo_filename, demo_mode, **kwargs):
+    """
+    File uploader that falls back to an example file in demo mode
+
+    Returns:
+        tuple: Name and content of the file, or (None, None).
+    """
+    uploaded = st.file_uploader(label, **kwargs)
+    if uploaded is not None:
+        return uploaded.name, uploaded.getvalue()
+    if demo_mode:
+        st.info(f"Using demo file: {demo_filename}")
+        return demo_filename, read_example(demo_filename)
+    return None, None
+
+
+def fitting_page(pk_csv, mhz, sw, deadtime, demo_mode):
+    """Parameters, processing and results of the AMARES Fitting mode"""
+    st.subheader("FID Data")
+    fid_name, fid_data = input_file(
+        "Upload FID file (e.g., CSV, TXT, NPY, or Matlab), "
+        f"[File I/O Instruction]({DOCS_URL}/fileio.html)",
+        DEMO_FID,
+        demo_mode,
+        key="analysis_fid",
+    )
+
+    st.markdown("---")
+    st.header("Basic Fitting Parameters")
+    with st.container(border=True):
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            truncate_initial_points = st.number_input(
+                "Truncate initial points",
+                value=0,
+                min_value=0,
+                help="Truncate initial points from FID to remove fast decaying "
+                "components (e.g. macromolecule). This usually makes baseline more flat.",
+            )
+        with col2:
+            use_pk_g = st.session_state.get("use_pk_g", False)
+            g_global = st.number_input(
+                "Global g parameter",
+                value=0.0,
+                format="%.2f",
+                disabled=use_pk_g,
+                help="Global value for the `g` lineshape parameter. "
+                "Defaults to 0.0 (Lorentzian).",
+            )
+            st.checkbox(
+                "Use g from the prior knowledge",
+                key="use_pk_g",
+                help="Use the `g` values and bounds specified in the prior knowledge "
+                "instead of the global g parameter.",
+            )
+        with col3:
+            options = {
+                "least_squares": "Trust Region Reflective (least_squares) ",
+                "leastsq": "Levenberg–Marquardt (leastsq)",
+            }
+            method = st.selectbox(
+                "Fitting method",
+                options=list(options.keys()),
+                index=0,
+                format_func=lambda x: options[x],
+                help="leastsq is faster, least_squares is better",
+            )
+        with col4:
+            output_prefix = st.text_input(
+                "Output file prefix",
+                value="simple_example" if demo_mode else "amares_results",
+            )
+
+        col5, col6, col7 = st.columns([4, 2, 2])
+        with col5:
+            initialize_with_lm = st.checkbox(
+                "Initialize Fitting Parameters with Levenberg-Marquardt method",
+                value=True,
+                help="If True, a Levenberg-Marquardt initializer (least_sq) is executed internally.",
+            )
+        with col6:
+            flip_axis = st.checkbox(
+                "Flip Spectrum Axis",
+                help="If True, flip the FID axis by taking the complex conjugate.",
+            )
+        with col7:
+            normalize_fid = st.checkbox(
+                "Normalize FID data", help="If True, normalize the FID data."
+            )
+
+    with st.expander("Advanced Options", expanded=False):
+        adv_col1, adv_col2 = st.columns([3, 1])
+        with adv_col1:
+            st.write("Advanced Fitting Options")
+            sub_col1, sub_col2 = st.columns(2)
+            with sub_col1:
+                scale_amplitude = st.number_input(
+                    "Scale amplitude",
+                    value=1.0,
+                    format="%.2f",
+                    help="Scaling factor applied to the amplitude parameters loaded "
+                    "from priorknowledgefile. Useful when prior knowledge amplitudes "
+                    "significantly differ from the FID amplitude. Defaults to 1.0 "
+                    "(no scaling).",
+                )
+                delta_phase = st.number_input(
+                    "Additional phase shift (degrees)",
+                    value=0.0,
+                    format="%.1f",
+                    help="Additional phase shift (in degrees) to be applied to the "
+                    "prior knowledge phase values. Defaults to 0.0",
+                )
+                st.markdown(
+                    "[Initialize the fitting parameters]"
+                    f"({DOCS_URL}/notebooks/HSVDinitializer_unknowncompounds.html) "
+                    "with HSVD",
+                    help="If checked, the prior knowledge file will be ignored "
+                    "and peaks will be numbered automatically using HSVD ",
+                )
+                use_hsvd = st.checkbox("Use HSVD for initial parameters")
+            with sub_col2:
+                carrier = st.number_input(
+                    "Carrier frequency (ppm)",
+                    value=0.0,
+                    format="%.2f",
+                    help="carrier frequency in ppm, often used for water (4.7 ppm) "
+                    "or other reference metabolite such as Phosphocreatine "
+                    "(0 ppm).",
+                )
+                ppm_offset = st.number_input(
+                    "PPM offset",
+                    value=0.0,
+                    format="%.2f",
+                    help=" Adjust the ppm in `priorknowledgefile`. Default 0 ppm",
+                )
+                hsvd_components = None
+                if use_hsvd:
+                    hsvd_components = st.number_input(
+                        "Number of components for HSVD",
+                        value=12,
+                        min_value=1,
+                        help="Number of components to decompose the FID into.",
+                    )
+        with adv_col2:
+            st.write("Visualization Options")
+            ifphase = st.checkbox(
+                "Phase the spectrum",
+                help="Turn on 0th and 1st "
+                "order phasing for **visualization**. This does not "
+                "affect the fitting.",
+            )
+            ifphase_components = st.checkbox(
+                "Absorptive lineshape for fitted components",
+                help="Show each fitted component in the bottom panel "
+                "in absorptive lineshape for **visualization**. This "
+                "does not affect the fitting.",
+            )
+            lb = st.number_input(
+                "Line Broadening factor (Hz)",
+                value=2.0,
+                format="%.1f",
+                help="Line broadening parameter in Hz, used for spectrum "
+                "**visualization** only. Defaults to 2.0.",
+            )
+            xlim = None
+            if st.checkbox("Use custom X-axis limits", value=demo_mode):
+                x_min, x_max = st.slider(
+                    "Display X-axis range (ppm)",
+                    help="The x-axis limits for the **visualization** of spectrum in ppm. "
+                    "This does not affect the fitting.",
+                    min_value=-50.0,
+                    max_value=50.0,
+                    value=(-20.0, 10.0),
+                    step=0.5,
+                    format="%.1f",
+                )
+                xlim = (x_max, x_min)  # Inverted for MRS convention
+
+    settings = {
+        "initialize": {
+            "MHz": mhz,
+            "sw": sw,
+            "deadtime": deadtime,
+            "normalize_fid": normalize_fid,
+            "scale_amplitude": scale_amplitude,
+            "flip_axis": flip_axis,
+            "carrier": carrier,
+            "xlim": xlim,
+            "ppm_offset": ppm_offset,
+            "g_global": False if use_pk_g else g_global,
+            "delta_phase": delta_phase,
+            "truncate_initial_points": truncate_initial_points,
+        },
+        "fit": {"method": method, "initialize_with_lm": initialize_with_lm},
+        "plot": {
+            "ifphase": ifphase,
+            "ifphase_components": ifphase_components,
+            "lb": lb,
+        },
+        "hsvd_components": hsvd_components,
+    }
+    signature = make_signature(fid_name, fid_data, pk_csv, output_prefix, settings)
+
+    if fid_data is None:
+        st.info("Please upload a FID file to begin.")
+    elif st.button("Start AMARES Fitting", type="primary", key="process_analysis"):
+        st.session_state.pop("fit_result", None)
+        with st.spinner("Processing data..."):
+            try:
+                result = run_fit(fid_name, fid_data, pk_csv, output_prefix, settings)
+                st.session_state.fit_result = {**result, "signature": signature}
+            except Exception as e:
+                logger.exception("AMARES fitting failed")
+                st.error(f"An error occurred during processing: {e}")
+
+    result = st.session_state.get("fit_result")
+    if result is not None:
+        st.markdown("---")
+        st.header("Analysis Results")
+        show_outdated_warning(result, signature)
+        st.subheader("Fitting Results")
+        st.dataframe(result["table"])
+        st.subheader("Download Results")
+        show_downloads(result["files"])
+        with st.expander("View Fitted Spectrum", expanded=True):
+            st.image(result["svg"], width="stretch")
+
+
+def simulation_page(pk_csv, mhz, sw, deadtime):
+    """Parameters, processing and results of the Simple FID Simulation mode"""
+    st.header("FID Simulation Parameters")
+    st.info("Generate synthetic FID data from prior knowledge parameters")
+
+    sim_mode = st.radio(
+        "Simulation Mode",
+        ["Batch Simulation", "Multiple Transients", "Single FID"],
+        horizontal=True,
+    )
+
+    col1, col2, col3 = st.columns(3)
+    with col1:
+        sim_fid_len = st.number_input(
+            "Number of points",
+            value=1024,
+            min_value=128,
+            max_value=8192,
+            step=128,
+            key="sim_fid_len",
+            help="Length of the simulated FID",
+        )
+    with col2:
+        sim_filename = st.text_input(
+            "Output filename prefix",
+            value="simulated_fid",
+            key="sim_filename",
+            help="Base name for generated files",
+        )
+    with col3:
+        extra_line_broadening = st.number_input(
+            "Extra line broadening (Hz)",
+            value=0.0,
+            min_value=0.0,
+            max_value=100.0,
+            format="%.1f",
+            key="extra_line_broadening",
+            help="Additional line broadening to apply to all peaks in Hz",
+        )
+
+    # Mode-specific parameters
+    num_fids = 1
+    average = False
+    col1, col2, col3 = st.columns(3)
+    if sim_mode == "Single FID":
+        with col1:
+            snr = st.number_input(
+                "Target SNR. Set to 0 for no noise",
+                value=20.0,
+                min_value=0.0,
+                max_value=1000.0,
+                format="%.1f",
+                key="single_snr",
+                help="Target signal-to-noise ratio. Set to 0 for no noise.",
+            )
+    elif sim_mode == "Batch Simulation":
+        with col1:
+            num_fids = st.number_input(
+                "Number of simulations",
+                value=10,
+                min_value=2,
+                max_value=1000,
+                help="Number of FIDs to generate",
+            )
+        with col2:
+            snr = st.number_input(
+                "Target SNR for each spectrum in the batch. Set to 0 for no noise",
+                value=20.0,
+                min_value=0.0,
+                max_value=1000.0,
+                format="%.1f",
+                key="batch_snr",
+                help="SNR for each simulation",
+            )
+    else:  # Multiple Transients
+        with col1:
+            num_fids = st.number_input(
+                "Number of transients",
+                value=32,
+                min_value=2,
+                max_value=10000,
+                help="Number of transients to average",
+            )
+        with col2:
+            snr = st.number_input(
+                "SNR per transient. Set to 0 for no noise",
+                value=2.0,
+                min_value=0.0,
+                max_value=1000.0,
+                format="%.1f",
+                key="transient_snr",
+                help="SNR for each individual transient",
+            )
+        with col3:
+            st.metric(
+                "Expected final SNR",
+                f"{snr * np.sqrt(num_fids):.1f}" if snr > 0 else "Ideal (noise-free)",
+                help="SNR improves with √N for N transients"
+                if snr > 0
+                else "Perfect signal conditions",
+            )
+        output_format = st.radio(
+            "Choose output format:",
+            ["Averaged FID (1D)", "All Transients (2D)"],
+            index=0,
+            help="Choose whether to output averaged FID or all individual transients",
+        )
+        average = output_format == "Averaged FID (1D)"
+
+    st.subheader("Advanced Simulation Options")
+    adv_col1, adv_col2 = st.columns(2)
+    with adv_col1:
+        indsignal_start = st.number_input(
+            "Signal region start",
+            value=0,
+            min_value=0,
+            help="Start index for SNR calculation",
+        )
+        indsignal_end = st.number_input(
+            "Signal region end",
+            value=10,
+            min_value=1,
+            help="End index for SNR calculation",
+        )
+    with adv_col2:
+        pts_noise = st.number_input(
+            "Noise points from the end of the FID",
+            value=200,
+            min_value=50,
+            help="Number of points for noise estimation",
+        )
+        show_preview = st.checkbox(
+            "Show spectrum preview",
+            value=True,
+            help="Display the simulated spectrum",
+        )
+
+    with st.expander("Parameter Perturbation", expanded=False):
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            use_perturbation = st.checkbox(
+                "Enable perturbation",
+                value=False,
+                help="Add random variations to parameters",
+            )
+            override_constraints = st.checkbox(
+                "Override Prior Knowledge Constraints",
+                value=True,
+                disabled=not use_perturbation,
+                help="Allow perturbations to exceed prior knowledge bounds and constraints",
+            )
+        with col2:
+            amp_perturb = st.number_input(
+                "Amplitude variation (%)",
+                value=1.0,
+                min_value=0.0,
+                max_value=50.0,
+                format="%.1f",
+                disabled=not use_perturbation,
+                help="Random variation in peak amplitudes and linewidths",
+            )
+            freq_perturb = st.number_input(
+                "Frequency variation (Hz)",
+                value=10.0,
+                min_value=0.0,
+                max_value=100.0,
+                format="%.1f",
+                disabled=not use_perturbation,
+                help="Random frequency variations",
+            )
+        with col3:
+            phase_perturb = st.number_input(
+                "Phase variation (degrees)",
+                value=0.0,
+                min_value=0.0,
+                max_value=180.0,
+                format="%.1f",
+                disabled=not use_perturbation,
+                help="Random phase variations",
+            )
+            freq_drift = 0.0
+            if sim_mode != "Single FID":
+                unit = "scans" if sim_mode == "Batch Simulation" else "transients"
+                freq_drift = st.number_input(
+                    f"Frequency drift along the number of {unit} (Hz)",
+                    value=0.0,
+                    min_value=-500.0,
+                    max_value=500.0,
+                    format="%.1f",
+                    disabled=not use_perturbation,
+                    help="Frequency drift (Hz) applied linearly across scans/transients",
+                )
+
+    perturbation = None
+    if use_perturbation:
+        perturbation = {
+            "percentage": amp_perturb,
+            "freq_shift": freq_perturb,
+            "phase_shift": phase_perturb,
+            "deadtime": deadtime,
+            "override_constraints": override_constraints,
+        }
+    settings = {
+        "num_fids": num_fids,
+        "freq_drift": freq_drift,
+        "perturbation": perturbation,
+        "MHz": mhz,
+        "sw": sw,
+        "deadtime": deadtime,
+        "fid_len": sim_fid_len,
+        "snr_target": snr if snr > 0 else None,
+        "indsignal": (indsignal_start, indsignal_end),
+        "pts_noise": pts_noise,
+        "extra_line_broadening": extra_line_broadening,
+    }
+    inputs = (pk_csv, sim_filename, sim_mode, average, show_preview, settings)
+    signature = make_signature(*inputs)
+
+    if st.button("Generate Simulated FID", type="primary"):
+        st.session_state.pop("sim_result", None)
+        if pk_csv is None:
+            st.error(
+                "Please upload a Prior Knowledge file first to generate simulated FID."
+            )
+        else:
+            with st.spinner("Generating simulated FID..."):
+                try:
+                    result = run_simulation(*inputs)
+                    st.session_state.sim_result = {**result, "signature": signature}
+                except Exception as e:
+                    logger.exception("FID simulation failed")
+                    st.error(f"Error during FID simulation: {e}")
+
+    result = st.session_state.get("sim_result")
+    if result is not None:
+        st.markdown("---")
+        show_outdated_warning(result, signature)
+        st.success(result["message"])
+        show_downloads(result["files"])
+        for title, png in result["plots"]:
+            st.subheader(title)
+            st.image(png, width="stretch")
 
 
 def main():
     st.title(f"PyAMARES: MRS Data Analysis Web Interface\n v{pyAMARES.__version__}")
+    st.info(f"""
+    ### About pyAMARES
 
-    # Apply custom styling
-    apply_custom_css()
+    This is a web interface for [pyAMARES](https://github.com/HawkMRS/pyAMARES), an open-source Python library for fitting magnetic resonance spectroscopy (MRS) data.
 
-    # Add a separator
-    st.markdown("---")
+    We recommend using pyAMARES in Jupyter notebooks or Python scripts for more advanced features and flexibility.
 
-    # Create an info box with better formatting
-    with st.container():
-        st.info("""
-        ### About pyAMARES
+    For more information, please visit the [pyAMARES documentation]({DOCS_URL}/).
+    """)
 
-        This is a web interface for [pyAMARES](https://github.com/HawkMRS/pyAMARES), an open-source Python library for fitting magnetic resonance spectroscopy (MRS) data.
-
-        We recommend using pyAMARES in Jupyter notebooks or Python scripts for more advanced features and flexibility.
-
-        For more information, please visit the [pyAMARES documentation](https://pyamares.readthedocs.io/en/dev/).
-        """)
-
-    # Mode selection section FIRST
-    st.markdown("---")
     st.header("Mode")
-
-    # Create the mode selection section
     analysis_mode = st.radio(
         "Select Mode:",
         ["AMARES Fitting", "Simple FID Simulation"],
         index=0,
         help="Choose between AMARES Fitting or simulating FID data",
     )
-
-    # Convert to boolean for backward compatibility
     simulation_mode = analysis_mode == "Simple FID Simulation"
 
-    # Demo section AFTER mode selection
-    demo_col1, demo_col2 = st.columns([3, 1])
-    with demo_col1:
-        if analysis_mode == "AMARES Fitting":
-            st.write(
-                "New to PyAMARES? Try the demo mode to see how AMARES fitting works with sample FID and Prior Knowledge data."
-            )
-        else:  # FID Simulation
-            st.write(
-                "Try the demo mode to see how FID simulation works with sample Prior Knowledge data."
-            )
-    with demo_col2:
-        demo_button = st.button("Try Demo Mode", type="primary")
+    for name, value in DEFAULT_FID_PARAMETERS.items():
+        st.session_state.setdefault(name, value)
+    demo_mode = st.session_state.get("demo_mode", False)
 
-    # Add this section to handle the button click
-    if demo_button:
-        st.session_state.demo_mode = True
-        if analysis_mode == "AMARES Fitting":
-            st.success(
-                "Demo mode activated! Example FID and Prior Knowledge files will be loaded automatically."
-            )
-        else:  # FID Simulation
-            st.success(
-                "Demo mode activated! Example Prior Knowledge file will be loaded automatically for simulation."
-            )
-        st.markdown("---")
-        st.rerun()  # This forces a rerun to apply the demo mode changes
+    if demo_mode:
+        st.button("Exit Demo Mode", type="primary", on_click=exit_demo_mode)
+        if not simulation_mode:
+            with st.expander("Demo Mode Guide", expanded=True):
+                st.markdown("""
+                You're now using PyAMARES with sample 31P MRS data at 7T:
 
-    # GitHub raw URLs for the example files
-    GITHUB_RAW_BASE_URL = "https://raw.githubusercontent.com/HawkMRS/pyAMARES/main"
-    FID_EXAMPLE_URL = f"{GITHUB_RAW_BASE_URL}/pyAMARES/examples/fid.txt"
-    PK_EXAMPLE_URL = (
-        f"{GITHUB_RAW_BASE_URL}/pyAMARES/examples/example_human_brain_31P_7T.csv"
-    )
-
-    # Function to load file from GitHub raw URL
-    def load_file_from_github(url):
-        response = requests.get(url)
-        if response.status_code == 200:
-            return response.content
-        else:
-            st.error(
-                f"Failed to load demo file from {url}. Status code: {response.status_code}"
-            )
-            return None
-
-    # Initialize session state for storing dataframes and processing status
-    if "pk_dataframe" not in st.session_state:
-        st.session_state.pk_dataframe = None
-    if "processing_complete" not in st.session_state:
-        st.session_state.processing_complete = False
-
-    # File uploads section
-    st.header("📁 Input Files")
-
-    # Prior Knowledge File Upload (always needed)
-    st.subheader("Prior Knowledge File")
-    if "demo_mode" in st.session_state and st.session_state.demo_mode:
-        pk_file = st.file_uploader(
-            "Upload Prior Knowledge file or use the demo file",
-            type=["csv", "xlsx"],
-        )
-        if pk_file is None:
-            # Load PK file from GitHub
-            pk_content = load_file_from_github(PK_EXAMPLE_URL)
-            if pk_content is not None:
-                pk_file = BytesIO(pk_content)
-                pk_file.name = "demo_pk.csv"
-                st.info("Using demo Prior Knowledge file: demo_pk.csv")
+                1. A sample **FID (Free Induction Decay)** file and a **Prior Knowledge** file have been loaded
+                2. The parameters have been set for this data:
+                    - Field strength: 120.0 MHz (appropriate for 31P at 7T)
+                    - Spectral width: 10,000 Hz
+                    - Dead time: 300 microseconds
+                3. **Next Steps:**
+                    - Examine the Prior Knowledge file data (it's editable!)
+                    - Click "Start AMARES Fitting" to run the analysis
+                    - View and download the results below after processing
+                """)
     else:
-        pk_file = st.file_uploader(
-            "Upload [Prior Knowledge file]"
-            "(https://pyamares.readthedocs.io/en/dev/notebooks/priorknowledge.html) "
-            " (CSV, XLSX)",
-            type=["csv", "xlsx"],
-        )
+        demo_col1, demo_col2 = st.columns([3, 1])
+        with demo_col1:
+            if simulation_mode:
+                st.write(
+                    "Try the demo mode to see how FID simulation works with sample Prior Knowledge data."
+                )
+            else:
+                st.write(
+                    "New to PyAMARES? Try the demo mode to see how AMARES fitting works with sample FID and Prior Knowledge data."
+                )
+        with demo_col2:
+            st.button("Try Demo Mode", type="primary", on_click=enter_demo_mode)
+
+    st.header("📁 Input Files")
+    st.subheader("Prior Knowledge File")
+    pk_name, pk_data = input_file(
+        f"Upload [Prior Knowledge file]({DOCS_URL}/notebooks/priorknowledge.html) (CSV, XLSX)",
+        DEMO_PK,
+        demo_mode,
+        type=["csv", "xlsx"],
+        key="pk_file",
+    )
     st.markdown(
         "Please read the "
-        "[prior knowledge tutorial]"
-        "(https://pyamares.readthedocs.io/en/dev/notebooks/priorknowledge.html) "
+        f"[prior knowledge tutorial]({DOCS_URL}/notebooks/priorknowledge.html) "
         "for how to create and edit a prior knowledge file."
     )
+    pk_csv = None
+    if pk_data is not None:
+        pk_csv = edit_prior_knowledge(pk_name, pk_data)
 
-    # Set default parameter values if in demo mode (only for AMARES fitting mode)
-    if (
-        not simulation_mode
-        and "demo_mode" in st.session_state
-        and st.session_state.demo_mode
-    ):
-        # Add guided instructions for demo mode
-        with st.expander("Demo Mode Guide", expanded=True):
-            st.markdown("""
-            ### Getting Started - A Simple Example
-
-            You're now using PyAMARES with sample 31P MRS data at 7T. Here's what's happening:
-
-            1. We've loaded a sample **FID (Free Induction Decay)** file and a **Prior Knowledge** file directly from the PyAMARES GitHub repository
-            2. Default parameters have been set appropriate for this data:
-            - Field strength: 120.0 MHz (appropriate for 31P at 7T)
-            - Spectral width: 10,000 Hz
-            - Dead time: 300 microseconds
-
-            3. **Next Steps:**
-            - Examine the Prior Knowledge file data (it's editable!)
-            - Click "Start AMARES Fitting" to run the analysis
-            - View and download the results below after processing
-
-            """)
-
-        # Add exit demo mode button for AMARES fitting mode
-        if st.button("Exit Demo Mode", type="primary"):
-            if "demo_mode" in st.session_state:
-                del st.session_state.demo_mode
-            st.rerun()
-
-    # Display and make PK file editable immediately when uploaded
-    if pk_file is not None:
-        pk_dataframe = display_editable_pk(pk_file)
-
-    # FID Data Upload (only for AMARES fitting)
-    if not simulation_mode:
-        st.subheader("FID Data")
-        if "demo_mode" in st.session_state and st.session_state.demo_mode:
-            fid_file = st.file_uploader(
-                "Upload FID file or use the demo file", key="analysis_fid"
-            )
-            if fid_file is None:
-                # Load FID file from GitHub
-                fid_content = load_file_from_github(FID_EXAMPLE_URL)
-                if fid_content is not None:
-                    fid_file = BytesIO(fid_content)
-                    fid_file.name = "demo_fid.txt"
-                    st.info("Using demo FID file: demo_fid.txt")
-        else:
-            fid_file = st.file_uploader(
-                "Upload FID file (e.g., CSV, TXT, NPY, or Matlab), "
-                "[File I/O Instruction](https://pyamares.readthedocs.io/en/dev/fileio.html)",
-                key="analysis_fid",
-            )
-    else:
-        st.subheader("FID Simulation Mode")
-        st.info(
-            "**Simulation Mode Active**: Generate synthetic FID data from prior knowledge parameters"
-        )
-        fid_file = None
-
-    # Core MRS Parameters (shared between both modes)
     st.markdown("---")
     st.header("Basic FID Parameters")
     st.markdown("*These parameters are used by both AMARES fitting and FID simulation*")
-
     col1, col2, col3 = st.columns(3)
     with col1:
         mhz = st.number_input(
-            "Field strength (MHz)",
-            value=120.0,
-            format="%.6f",
-            step=0.00001,
-            key="shared_mhz",
+            "Field strength (MHz)", format="%.6f", step=0.00001, key="shared_mhz"
         )
     with col2:
-        sw = st.number_input(
-            "Spectral width (Hz)", value=10000.0, format="%.1f", key="shared_sw"
-        )
+        sw = st.number_input("Spectral width (Hz)", format="%.1f", key="shared_sw")
     with col3:
         deadtime = st.number_input(
             "Dead time (seconds)",
-            value=300e-6
-            if "demo_mode" in st.session_state and st.session_state.demo_mode
-            else 0.0,
             format="%.2e",
+            step=1e-6,
             help="The dead time or begin time in seconds before the FID signal starts",
             key="shared_deadtime",
         )
 
-    # Mode-specific parameters and processing
     st.markdown("---")
-
-    if not simulation_mode:
-        # AMARES FITTING MODE
-        st.header("Basic Fitting Parameters")
-
-        # Check if processing is complete and show notification
-        if st.session_state.processing_complete:
-            st.success("Analysis Complete! Results are available below.")
-
-        # Analysis-specific parameters
-        with st.container():
-            st.markdown('<div class="parameter-section">', unsafe_allow_html=True)
-
-            col1, col2, col3, col4 = st.columns(4)
-            with col1:
-                truncate_initial_points = st.number_input(
-                    "Truncate initial points",
-                    value=0,
-                    min_value=0,
-                    help="Truncate initial points from FID to remove fast decaying "
-                    "components (e.g. macromolecule). This usually makes baseline more flat.",
-                )
-            with col2:
-                g_global = st.number_input(
-                    "Global g parameter",
-                    value=0.0,
-                    format="%.2f",
-                    help="Global value for the `g` lineshape parameter. "
-                    "Defaults to 0.0 (Lorentzian). If set to False, the g values "
-                    "specified in the prior knowledge will be used.",
-                )
-            with col3:
-                options = {
-                    "least_squares": "Trust Region Reflective (least_squares) ",
-                    "leastsq": "Levenberg–Marquardt (leastsq)",
-                }
-                method = st.selectbox(
-                    "Fitting method",
-                    options=list(options.keys()),
-                    index=0,
-                    format_func=lambda x: options[x],
-                    help="leatsq is faster, least_squares is better",
-                )
-            with col4:
-                output_prefix = st.text_input(
-                    "Output file prefix",
-                    value="simple_example"
-                    if "demo_mode" in st.session_state and st.session_state.demo_mode
-                    else "amares_results",
-                )
-
-            col5, col6, col7 = st.columns([4, 2, 2])
-            with col5:
-                initialize_with_lm = st.checkbox(
-                    "Initialize Fitting Parameters with Levenberg-Marquardt method",
-                    value=True,
-                    help="If True, a Levenberg-Marquardt initializer (least_sq) is executed internally.",
-                )
-            with col6:
-                flip_axis = st.checkbox(
-                    "Flip Spectrum Axis",
-                    help="If True, flip the FID axis by taking the complex conjugate.",
-                )
-            with col7:
-                normalize_fid = st.checkbox(
-                    "Normalize FID data", help="If True, normalize the FID data."
-                )
-
-            st.markdown("</div>", unsafe_allow_html=True)
-
-        # Advanced options for analysis (foldable section)
-        with st.expander("Advanced Options", expanded=False):
-            adv_col1, adv_col2 = st.columns([3, 1])
-            with adv_col1:
-                st.write("Advanced Fitting Options")
-                sub_col1, sub_col2 = st.columns(2)
-                with sub_col1:
-                    scale_amplitude = st.number_input(
-                        "Scale amplitude",
-                        value=1.0,
-                        format="%.2f",
-                        help="Scaling factor applied to the amplitude parameters loaded "
-                        "from priorknowledgefile. Useful when prior knowledge amplitudes "
-                        "significantly differ from the FID amplitude. Defaults to 1.0 "
-                        "(no scaling).",
-                    )
-                    delta_phase = st.number_input(
-                        "Additional phase shift (degrees)",
-                        value=0.0,
-                        format="%.1f",
-                        help="Additional phase shift (in degrees) to be applied to the "
-                        "prior knowledge phase values. Defaults to 0.0",
-                    )
-                    st.markdown(
-                        "[Initialize the fitting parameters]"
-                        "(https://pyamares.readthedocs.io/en/dev/"
-                        "notebooks/HSVDinitializer_unknowncompounds.html) "
-                        "with HSVD",
-                        help="If checked, the prior knowledge file will be ignored "
-                        "and peaks will be numbered automatically using HSVD ",
-                    )
-                    use_hsvd = st.checkbox("Use HSVD for initial parameters")
-                with sub_col2:
-                    carrier = st.number_input(
-                        "Carrier frequency (ppm)",
-                        value=0.0,
-                        format="%.2f",
-                        help="carrier frequency in ppm, often used for water (4.7 ppm) "
-                        "or other reference metabolite such as Phosphocreatine "
-                        "(0 ppm).",
-                    )
-                    ppm_offset = st.number_input(
-                        "PPM offset",
-                        value=0.0,
-                        format="%.2f",
-                        help=" Adjust the ppm in `priorknowledgefile`. Default 0 ppm",
-                    )
-                    if use_hsvd:
-                        num_of_component = st.number_input(
-                            "Number of components for HSVD",
-                            value=12,
-                            min_value=1,
-                            help="Number of components to decompose the FID into.",
-                        )
-            with adv_col2:
-                st.write("Visualization Options")
-                ifphase = st.checkbox(
-                    "Phase the spectrum",
-                    help="Turn on 0th and 1st "
-                    "order phasing for **visualization**. This does not "
-                    "affect the fitting.",
-                )
-                ifphase_components = st.checkbox(
-                    "Absorptive lineshape for fitted components",
-                    help="Show each fitted component in the bottom panel "
-                    "in absorptive lineshape for **visualization**. This "
-                    "does not affect the fitting.",
-                )
-                lb = st.number_input(
-                    "Line Broadening factor (Hz)",
-                    value=2.0,
-                    format="%.1f",
-                    help="Line broadening parameter in Hz, used for spectrum "
-                    "**visualization** only. Defaults to 2.0.",
-                )
-                use_custom_xlim = st.checkbox(
-                    "Use custom X-axis limits",
-                    value=True
-                    if "demo_mode" in st.session_state and st.session_state.demo_mode
-                    else False,
-                )
-
-                # Show slider only if checkbox is checked and set xlim accordingly
-                if use_custom_xlim:
-                    x_min, x_max = st.slider(
-                        "Display X-axis range (ppm)",
-                        help="The x-axis limits for the **visualization** of spectrum in ppm. "
-                        "This does not affect the fitting.",
-                        min_value=-50.0,
-                        max_value=50.0,
-                        value=(-20.0, 10.0),  # Default values (min, max)
-                        step=0.5,
-                        format="%.1f",
-                    )
-                    xlim = (x_max, x_min)  # Inverted for MRS convention
-                else:
-                    # Disable custom limits
-                    xlim = None
-
-        # Process button for AMARES
-        if fid_file is None:
-            st.info("Please upload a FID file to begin.")
-        else:
-            process_button = st.button(
-                "Start AMARES Fitting", type="primary", key="process_analysis"
-            )
-
-            # Process data when the button is clicked and files are uploaded
-            if process_button:
-                # Set the processing flag to indicate we're starting
-                st.session_state.processing_complete = False
-
-                with st.spinner("Processing data..."):
-                    # Create temporary files for the uploads
-                    fid_file_extension = os.path.splitext(fid_file.name)[1]
-                    with tempfile.NamedTemporaryFile(
-                        delete=False, suffix=fid_file_extension
-                    ) as tmp_fid:
-                        tmp_fid.write(fid_file.getvalue())
-                        fid_path = tmp_fid.name
-
-                    pk_path = None
-                    # Check if we have edited pk data in session state
-                    if st.session_state.pk_dataframe is not None:
-                        # Create a temporary file from the edited dataframe
-                        with tempfile.NamedTemporaryFile(
-                            delete=False, suffix=".csv"
-                        ) as tmp_pk:
-                            st.session_state.pk_dataframe.to_csv(
-                                tmp_pk.name, index=False
-                            )
-                            pk_path = tmp_pk.name
-                    elif pk_file is not None:
-                        # Use the uploaded file if no edits
-                        file_extension = os.path.splitext(pk_file.name)[1]
-                        with tempfile.NamedTemporaryFile(
-                            delete=False, suffix=file_extension
-                        ) as tmp_pk:
-                            tmp_pk.write(pk_file.getvalue())
-                            pk_path = tmp_pk.name
-
-                    try:
-                        # Read FID data
-                        fid = pyAMARES.readmrs(fid_path)
-
-                        # Initialize FID
-                        FIDobj = pyAMARES.initialize_FID(
-                            fid,
-                            priorknowledgefile=pk_path,
-                            MHz=mhz,
-                            sw=sw,
-                            deadtime=deadtime,
-                            normalize_fid=normalize_fid,
-                            scale_amplitude=scale_amplitude,
-                            flip_axis=flip_axis,
-                            preview=False,  # We'll handle visualization in Streamlit
-                            carrier=carrier,
-                            xlim=xlim,
-                            ppm_offset=ppm_offset,
-                            g_global=g_global,
-                            delta_phase=delta_phase,
-                            truncate_initial_points=truncate_initial_points,
-                        )
-
-                        # Use HSVD initializer if selected
-                        if use_hsvd:
-                            fitting_parameters = pyAMARES.HSVDinitializer(
-                                fid_parameters=FIDobj,
-                                num_of_component=num_of_component,
-                                preview=False,  # We'll handle visualization in Streamlit
-                            )
-                        else:
-                            fitting_parameters = FIDobj.initialParams
-
-                        # Fitting
-                        out1 = pyAMARES.fitAMARES(
-                            fid_parameters=FIDobj,
-                            fitting_parameters=fitting_parameters,
-                            method=method,
-                            ifplot=False,
-                            inplace=False,
-                            initialize_with_lm=initialize_with_lm,
-                        )
-
-                        # Save results to temporary files
-                        temp_dir = tempfile.mkdtemp()
-                        csv_path = os.path.join(temp_dir, f"{output_prefix}.csv")
-                        html_path = os.path.join(temp_dir, f"{output_prefix}.html")
-                        svg_path = os.path.join(temp_dir, f"{output_prefix}.svg")
-
-                        # Save results
-                        if use_hsvd:
-                            out1.result_multiplets.to_csv(csv_path)
-                        else:
-                            out1.result_sum.to_csv(csv_path)
-
-                        if sys.version_info >= (3, 7):
-                            out1.styled_df.to_html(html_path)
-
-                        # Set plot parameters and generate plot
-                        out1.plotParameters.ifphase = ifphase
-                        out1.plotParameters.ifphase_components = ifphase_components
-                        out1.plotParameters.lb = lb
-                        pyAMARES.plotAMARES(fid_parameters=out1, filename=svg_path)
-
-                        # Set the processing complete flag
-                        st.session_state.processing_complete = True
-
-                        # Display success message
-                        st.success("Complete! Fitting results are ready below.")
-
-                        # Display a divider
-                        st.markdown("---")
-
-                        # Results display section
-                        st.header("Analysis Results")
-
-                        # Reorder display elements - table first, then fitted spectrum
-                        # Display the result table
-                        st.subheader("Fitting Results")
-                        if use_hsvd:
-                            st.dataframe(
-                                pyAMARES.highlight_dataframe(out1.result_multiplets)
-                            )
-                        else:
-                            st.dataframe(out1.simple_df)
-
-                        # Create download links
-                        st.subheader("Download Results")
-
-                        st.markdown(
-                            get_download_link(csv_path, "Download CSV Results"),
-                            unsafe_allow_html=True,
-                        )
-
-                        if sys.version_info >= (3, 7):
-                            st.markdown(
-                                get_download_link(html_path, "Download HTML Report"),
-                                unsafe_allow_html=True,
-                            )
-
-                        st.markdown(
-                            get_download_link(svg_path, "Download SVG Plot"),
-                            unsafe_allow_html=True,
-                        )
-
-                        # Add expander for fitted spectrum to save space
-                        with st.expander("View Fitted Spectrum", expanded=True):
-                            with open(svg_path, "rb") as f:
-                                svg_content = f.read()
-                                # Use a container with scrolling to prevent the SVG from being hidden
-                                st.components.v1.html(
-                                    svg_content, height=800, scrolling=True
-                                )
-
-                        # Clean up temporary files
-                        os.unlink(fid_path)
-                        if pk_path:
-                            os.unlink(pk_path)
-
-                    except Exception as e:
-                        st.error(f"An error occurred during processing: {str(e)}")
-
-                        # Clean up temporary files
-                        if "fid_path" in locals():
-                            os.unlink(fid_path)
-                        if "pk_path" in locals() and pk_path:
-                            os.unlink(pk_path)
-
+    if simulation_mode:
+        simulation_page(pk_csv, mhz, sw, deadtime)
     else:
-        # FID SIMULATION MODE
-        st.header("FID Simulation Parameters")
-
-        # Initialize freq_drift as it will be used in perturbation logic
-        freq_drift = 0.0
-
-        with st.container():
-            # Simulation mode selection
-            sim_mode = st.radio(
-                "Simulation Mode",
-                ["Batch Simulation", "Multiple Transients", "Single FID"],
-                horizontal=True,
-            )
-
-            # Common simulation parameters
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                sim_fid_len = st.number_input(
-                    "Number of points",
-                    value=1024,
-                    min_value=128,
-                    max_value=8192,
-                    step=128,
-                    key="sim_fid_len",
-                    help="Length of the simulated FID",
-                )
-
-            with col2:
-                sim_filename = st.text_input(
-                    "Output filename prefix",
-                    value="simulated_fid",
-                    key="sim_filename",
-                    help="Base name for generated files",
-                )
-
-            with col3:
-                extra_line_broadening = st.number_input(
-                    "Extra line broadening (Hz)",
-                    value=0.0,
-                    min_value=0.0,
-                    max_value=100.0,
-                    format="%.1f",
-                    key="extra_line_broadening",
-                    help="Additional line broadening to apply to all peaks in Hz",
-                )
-
-        # Mode-specific parameters
-        if sim_mode == "Single FID":
-            col1, col2 = st.columns(2)
-            with col1:
-                sim_snr = st.number_input(
-                    "Target SNR. Set to 0 for no noise",
-                    value=20.0,
-                    min_value=0.0,
-                    max_value=1000.0,
-                    format="%.1f",
-                    key="single_snr",
-                    help="Target signal-to-noise ratio. Set to 0 for no noise.",
-                )
-
-        elif sim_mode == "Batch Simulation":
-            col1, col2 = st.columns(2)
-            with col1:
-                num_simulations = st.number_input(
-                    "Number of simulations",
-                    value=10,
-                    min_value=2,
-                    max_value=1000,
-                    help="Number of FIDs to generate",
-                )
-            with col2:
-                batch_snr = st.number_input(
-                    "Target SNR for each spectrum in the batch. Set to 0 for no noise",
-                    value=20.0,
-                    min_value=0.0,
-                    max_value=1000.0,
-                    format="%.1f",
-                    key="batch_snr",
-                    help="SNR for each simulation",
-                )
-
-        else:  # Multiple Transients
-            col1, col2, col3 = st.columns(3)
-            with col1:
-                num_transients = st.number_input(
-                    "Number of transients",
-                    value=32,
-                    min_value=2,
-                    max_value=10000,
-                    help="Number of transients to average",
-                )
-            with col2:
-                transient_snr = st.number_input(
-                    "SNR per transient. Set to 0 for no noise",
-                    value=2.0,
-                    min_value=0.0,
-                    max_value=1000.0,
-                    format="%.1f",
-                    key="transient_snr",
-                    help="SNR for each individual transient",
-                )
-            with col3:
-                st.metric(
-                    "Expected final SNR",
-                    (
-                        f"{transient_snr * np.sqrt(num_transients):.1f}"
-                        if transient_snr > 0
-                        else "Ideal (noise-free)"
-                    ),
-                    help="SNR improves with √N for N transients"
-                    if transient_snr > 0
-                    else "Perfect signal conditions",
-                )
-
-            # Add output format selection for Multiple Transients mode
-            st.subheader("Output Format")
-            output_format = st.radio(
-                "Choose output format:",
-                ["Averaged FID (1D)", "All Transients (2D)"],
-                index=0,
-                help="Choose whether to output averaged FID or all individual transients",
-            )
-
-        # Advanced Simulation Options
-        st.subheader("Advanced Simulation Options")
-        adv_col1, adv_col2 = st.columns(2)
-        with adv_col1:
-            indsignal_start = st.number_input(
-                "Signal region start",
-                value=0,
-                min_value=0,
-                help="Start index for SNR calculation",
-            )
-            indsignal_end = st.number_input(
-                "Signal region end",
-                value=10,
-                min_value=1,
-                help="End index for SNR calculation",
-            )
-        with adv_col2:
-            pts_noise = st.number_input(
-                "Noise points from the end of the FID",
-                value=200,
-                min_value=50,
-                help="Number of points for noise estimation",
-            )
-            show_preview = st.checkbox(
-                "Show spectrum preview",
-                value=True,
-                help="Display the simulated spectrum",
-            )
-
-        # Parameter Perturbation (foldable section) - IMPROVED LAYOUT
-        st.subheader("Parameter Perturbation")
-        with st.expander("Parameter Perturbation", expanded=False):
-            # First row: Enable perturbation, Amplitude variation, Phase variation
-            perturb_col1, perturb_col2, perturb_col3 = st.columns(3)
-
-            with perturb_col1:
-                use_perturbation = st.checkbox(
-                    "Enable perturbation",
-                    value=False,
-                    help="Add random variations to parameters",
-                )
-
-            with perturb_col2:
-                amp_perturb = st.number_input(
-                    "Amplitude variation (%)",
-                    value=1.0,
-                    min_value=0.0,
-                    max_value=50.0,
-                    format="%.1f",
-                    disabled=not use_perturbation,
-                    help="Random variation in peak amplitudes",
-                )
-
-            with perturb_col3:
-                phase_perturb = st.number_input(
-                    "Phase variation (degrees)",
-                    value=0.0,
-                    min_value=0.0,
-                    max_value=180.0,
-                    format="%.1f",
-                    disabled=not use_perturbation,
-                    help="Random phase variations",
-                )
-
-            # Second row: Override constraints, Frequency variation and Frequency drift
-            freq_col1, freq_col2, freq_col3 = st.columns(3)
-
-            with freq_col1:
-                override_constraints = st.checkbox(
-                    "Override Prior Knowledge Constraints",
-                    value=True,
-                    disabled=not use_perturbation,
-                    help="Allow perturbations to exceed prior knowledge bounds and constraints",
-                )
-
-            with freq_col2:
-                freq_perturb = st.number_input(
-                    "Frequency variation (Hz)",
-                    value=10.0,
-                    min_value=0.0,
-                    max_value=100.0,
-                    format="%.1f",
-                    disabled=not use_perturbation,
-                    help="Random frequency variations",
-                )
-
-            # Frequency drift parameter (only for Batch Simulation and Multiple Transients)
-            if sim_mode in ["Batch Simulation", "Multiple Transients"]:
-                if sim_mode == "Batch Simulation":
-                    drift_label = "Frequency drift along the number of scans (Hz)"
-                else:  # Multiple Transients
-                    drift_label = "Frequency drift along the number of transients (Hz)"
-
-                with freq_col3:
-                    freq_drift = st.number_input(
-                        drift_label,
-                        value=0.0,
-                        min_value=-500.0,
-                        max_value=500.0,
-                        format="%.1f",
-                        help="Frequency drift (Hz) applied linearly across scans/transients",
-                    )
-            else:
-                freq_drift = 0.0  # Default for Single FID mode
-
-        # Simulation button
-        simulate_button = st.button("Generate Simulated FID", type="primary")
-
-        if simulate_button:
-            if pk_file is None:
-                st.error(
-                    "Please upload a Prior Knowledge file first to generate simulated FID."
-                )
-            else:
-                with st.spinner("Generating simulated FID..."):
-                    try:
-                        # Create temporary PK file
-                        if st.session_state.pk_dataframe is not None:
-                            with tempfile.NamedTemporaryFile(
-                                delete=False, suffix=".csv"
-                            ) as tmp_pk:
-                                st.session_state.pk_dataframe.to_csv(
-                                    tmp_pk.name, index=False
-                                )
-                                pk_path_sim = tmp_pk.name
-                        else:
-                            file_extension = os.path.splitext(pk_file.name)[1]
-                            with tempfile.NamedTemporaryFile(
-                                delete=False, suffix=file_extension
-                            ) as tmp_pk:
-                                tmp_pk.write(pk_file.getvalue())
-                                pk_path_sim = tmp_pk.name
-
-                        # Initialize prior knowledge
-                        priorknowledge = pyAMARES.initialize_FID(
-                            fid=None,
-                            priorknowledgefile=pk_path_sim,
-                            MHz=mhz,
-                            sw=sw,
-                            preview=False,
-                        )
-
-                        # Create output directory
-                        temp_dir = tempfile.mkdtemp()
-
-                        if sim_mode == "Single FID":
-                            # Get parameters
-                            params = priorknowledge.initialParams
-
-                            # Apply perturbation if enabled
-                            if use_perturbation:
-                                params, _ = perturb_table(
-                                    params,
-                                    percentage=amp_perturb,
-                                    freq_shift=freq_perturb,
-                                    phase_shift=phase_perturb,
-                                    extra_freq_drift=freq_drift,
-                                    # sw=sw,
-                                    # n_points=sim_fid_len,
-                                    deadtime=deadtime,
-                                    override_constraints=override_constraints,
-                                )
-
-                            # Generate single FID
-                            simulated_fid = pyAMARES.kernel.fid.simulate_fid(
-                                params,
-                                MHz=mhz,
-                                sw=sw,
-                                deadtime=deadtime,
-                                fid_len=sim_fid_len,
-                                snr_target=sim_snr if sim_snr > 0 else None,
-                                indsignal=(indsignal_start, indsignal_end),
-                                pts_noise=pts_noise,
-                                preview=False,
-                                extra_line_broadening=extra_line_broadening,
-                            )
-
-                            # Save files
-                            # ASCII format
-                            ascii_path = os.path.join(temp_dir, f"{sim_filename}.txt")
-                            np.savetxt(
-                                ascii_path,
-                                np.column_stack(
-                                    (simulated_fid.real, simulated_fid.imag)
-                                ),
-                                delimiter="\t",
-                                header="Real\tImaginary",
-                            )
-
-                            # NPY format
-                            npy_path = os.path.join(temp_dir, f"{sim_filename}.npy")
-                            np.save(npy_path, simulated_fid)
-
-                            # MATLAB format
-                            mat_path = os.path.join(temp_dir, f"{sim_filename}.mat")
-                            mat_success = save_fid_matlab(simulated_fid, mat_path)
-
-                            st.success("Single FID simulation complete!")
-
-                            # Download links
-                            col1, col2, col3 = st.columns(3)
-                            with col1:
-                                st.markdown(
-                                    get_download_link(
-                                        ascii_path, f"Download {sim_filename}.txt"
-                                    ),
-                                    unsafe_allow_html=True,
-                                )
-                            with col2:
-                                with open(npy_path, "rb") as f:
-                                    npy_data = f.read()
-                                st.markdown(
-                                    get_download_link_data(
-                                        npy_data,
-                                        f"{sim_filename}.npy",
-                                        f"Download {sim_filename}.npy",
-                                    ),
-                                    unsafe_allow_html=True,
-                                )
-                            with col3:
-                                if mat_success:
-                                    with open(mat_path, "rb") as f:
-                                        mat_data = f.read()
-                                    st.markdown(
-                                        get_download_link_data(
-                                            mat_data,
-                                            f"{sim_filename}.mat",
-                                            f"Download {sim_filename}.mat",
-                                        ),
-                                        unsafe_allow_html=True,
-                                    )
-
-                            # Preview
-                            if show_preview:
-                                fig = generate_spectrum_preview(
-                                    simulated_fid,
-                                    sw,
-                                    mhz,
-                                    indsignal_start=indsignal_start,
-                                    indsignal_end=indsignal_end,
-                                    pts_noise=pts_noise,
-                                    xlim=xlim if "xlim" in locals() else None,
-                                )
-                                st.pyplot(fig)
-                                plt.close()
-
-                        elif sim_mode == "Batch Simulation":
-                            # Generate batch of FIDs
-                            fid_batch = []
-                            progress_bar = st.progress(0)
-                            if freq_drift != 0:
-                                freq_drift_arr = np.linspace(
-                                    0, freq_drift, num_simulations
-                                )
-                            else:
-                                freq_drift_arr = np.zeros(num_simulations)
-
-                            phase_drift_arr = np.zeros(num_simulations)
-                            ak_drift_arr = np.zeros(num_simulations)
-                            dk_drift_arr = np.zeros(num_simulations)
-
-                            for i in range(num_simulations):
-                                params = priorknowledge.initialParams
-
-                                # Always apply new perturbation for each simulation
-                                if use_perturbation:
-                                    params, deltas = perturb_table(
-                                        params,
-                                        percentage=amp_perturb,
-                                        freq_shift=freq_perturb,
-                                        phase_shift=phase_perturb,
-                                        extra_freq_drift=freq_drift_arr[i],
-                                        # sw=sw,
-                                        # n_points=sim_fid_len,
-                                        deadtime=deadtime,
-                                        override_constraints=override_constraints,
-                                    )
-
-                                    ak_drift_arr[i] = deltas.get("ak", 0.0)
-                                    dk_drift_arr[i] = deltas.get("dk", 0.0)
-                                    phase_drift_arr[i] = deltas.get("phi", 0.0)
-                                    freq_drift_arr[i] = deltas.get(
-                                        "freq", freq_drift_arr[i]
-                                    )  # Freq has been perturbed here
-
-                                # Generate FID
-                                fid = pyAMARES.kernel.fid.simulate_fid(
-                                    params,
-                                    MHz=mhz,
-                                    sw=sw,
-                                    deadtime=deadtime,
-                                    fid_len=sim_fid_len,
-                                    snr_target=batch_snr if batch_snr > 0 else None,
-                                    indsignal=(indsignal_start, indsignal_end),
-                                    pts_noise=pts_noise,
-                                    preview=False,
-                                    extra_line_broadening=extra_line_broadening,
-                                )
-
-                                fid_batch.append(fid)
-                                progress_bar.progress((i + 1) / num_simulations)
-
-                            # Convert to numpy array
-                            fid_batch = np.array(fid_batch)
-
-                            # Save batch files (NPY and MATLAB only)
-                            npy_batch_path = os.path.join(
-                                temp_dir, f"{sim_filename}_batch.npy"
-                            )
-                            np.save(npy_batch_path, fid_batch)
-
-                            mat_batch_path = os.path.join(
-                                temp_dir, f"{sim_filename}_batch.mat"
-                            )
-                            mat_success = save_fid_matlab(fid_batch, mat_batch_path)
-
-                            st.success(
-                                f"Batch simulation complete! Generated {num_simulations} FIDs."
-                            )
-
-                            # Download links
-                            col1, col2 = st.columns(2)
-                            with col1:
-                                with open(npy_batch_path, "rb") as f:
-                                    npy_data = f.read()
-                                st.markdown(
-                                    get_download_link_data(
-                                        npy_data,
-                                        f"{sim_filename}_batch.npy",
-                                        "Download Batch NPY",
-                                    ),
-                                    unsafe_allow_html=True,
-                                )
-                            with col2:
-                                if mat_success:
-                                    with open(mat_batch_path, "rb") as f:
-                                        mat_data = f.read()
-                                    st.markdown(
-                                        get_download_link_data(
-                                            mat_data,
-                                            f"{sim_filename}_batch.mat",
-                                            "Download Batch MAT",
-                                        ),
-                                        unsafe_allow_html=True,
-                                    )
-
-                            # Preview first FID
-                            if show_preview:
-                                st.subheader("Preview (First FID in batch)")
-                                fig = generate_spectrum_preview(
-                                    fid_batch,
-                                    sw,
-                                    mhz,
-                                    indsignal_start=indsignal_start,
-                                    indsignal_end=indsignal_end,
-                                    pts_noise=pts_noise,
-                                    xlim=xlim if "xlim" in locals() else None,
-                                )
-                                st.pyplot(fig)
-                                plt.close()
-
-                                # Only show drift plots if perturbation is enabled
-                                if use_perturbation:
-                                    st.subheader("Perturbed Parameters")
-                                    fig2 = plot_drift_arrays(
-                                        ak_drift_arr,
-                                        dk_drift_arr,
-                                        freq_drift_arr,
-                                        phase_drift_arr,
-                                    )
-                                    st.pyplot(fig2)
-                                    plt.close()
-
-                        else:  # Multiple Transients
-                            # Generate and average transients
-                            transients = []
-                            progress_bar = st.progress(0)
-
-                            if freq_drift != 0:
-                                freq_drift_arr = np.linspace(
-                                    0, freq_drift, num_transients
-                                )
-                            else:
-                                freq_drift_arr = np.zeros(num_transients)
-
-                            phase_drift_arr = np.zeros(num_transients)
-                            ak_drift_arr = np.zeros(num_transients)
-                            dk_drift_arr = np.zeros(num_transients)
-
-                            for i in range(num_transients):
-                                params = priorknowledge.initialParams
-
-                                # Apply perturbation if enabled
-                                if use_perturbation:
-                                    params, deltas = perturb_table(
-                                        params,
-                                        percentage=amp_perturb,
-                                        freq_shift=freq_perturb,
-                                        phase_shift=phase_perturb,
-                                        extra_freq_drift=freq_drift_arr[i],
-                                        # sw=sw,
-                                        # n_points=sim_fid_len,
-                                        deadtime=deadtime,
-                                        override_constraints=override_constraints,
-                                    )
-
-                                    ak_drift_arr[i] = deltas.get("ak", 0.0)
-                                    dk_drift_arr[i] = deltas.get("dk", 0.0)
-                                    phase_drift_arr[i] = deltas.get("phi", 0.0)
-                                    freq_drift_arr[i] = deltas.get(
-                                        "freq", freq_drift_arr[i]
-                                    )
-
-                                # Generate transient
-                                fid = pyAMARES.kernel.fid.simulate_fid(
-                                    params,
-                                    MHz=mhz,
-                                    sw=sw,
-                                    deadtime=deadtime,
-                                    fid_len=sim_fid_len,
-                                    snr_target=transient_snr
-                                    if transient_snr > 0
-                                    else None,
-                                    indsignal=(indsignal_start, indsignal_end),
-                                    pts_noise=pts_noise,
-                                    preview=False,
-                                    extra_line_broadening=extra_line_broadening,
-                                )
-
-                                transients.append(fid)
-                                progress_bar.progress((i + 1) / num_transients)
-
-                            # Convert transients to numpy array
-                            transients_array = np.array(transients)
-
-                            if output_format == "Averaged FID (1D)":
-                                # Average transients
-                                averaged_fid = np.mean(transients_array, axis=0)
-
-                                # Save averaged FID
-                                # ASCII format
-                                ascii_avg_path = os.path.join(
-                                    temp_dir, f"{sim_filename}_averaged.txt"
-                                )
-                                np.savetxt(
-                                    ascii_avg_path,
-                                    np.column_stack(
-                                        (averaged_fid.real, averaged_fid.imag)
-                                    ),
-                                    delimiter="\t",
-                                    header="Real\tImaginary",
-                                )
-
-                                # NPY format
-                                npy_avg_path = os.path.join(
-                                    temp_dir, f"{sim_filename}_averaged.npy"
-                                )
-                                np.save(npy_avg_path, averaged_fid)
-
-                                # MATLAB format
-                                mat_avg_path = os.path.join(
-                                    temp_dir, f"{sim_filename}_averaged.mat"
-                                )
-                                mat_success = save_fid_matlab(
-                                    averaged_fid, mat_avg_path
-                                )
-
-                                # Calculate actual SNR of averaged FID
-                                actual_snr = pyAMARES.fidSNR(
-                                    averaged_fid,
-                                    indsignal=(indsignal_start, indsignal_end),
-                                    pts_noise=pts_noise,
-                                )
-
-                                st.success(
-                                    f"Averaged {num_transients} transients! Final SNR ≈ {actual_snr:.1f}"
-                                )
-
-                                # Download links
-                                st.subheader("Download Averaged FID")
-                                col1, col2, col3 = st.columns(3)
-                                with col1:
-                                    st.markdown(
-                                        get_download_link(
-                                            ascii_avg_path, "Download Averaged ASCII"
-                                        ),
-                                        unsafe_allow_html=True,
-                                    )
-                                with col2:
-                                    with open(npy_avg_path, "rb") as f:
-                                        npy_data = f.read()
-                                    st.markdown(
-                                        get_download_link_data(
-                                            npy_data,
-                                            f"{sim_filename}_averaged.npy",
-                                            "Download Averaged NPY",
-                                        ),
-                                        unsafe_allow_html=True,
-                                    )
-                                with col3:
-                                    if mat_success:
-                                        with open(mat_avg_path, "rb") as f:
-                                            mat_data = f.read()
-                                        st.markdown(
-                                            get_download_link_data(
-                                                mat_data,
-                                                f"{sim_filename}_averaged.mat",
-                                                "Download Averaged MAT",
-                                            ),
-                                            unsafe_allow_html=True,
-                                        )
-
-                                # Preview
-                                if show_preview:
-                                    st.subheader("Preview of Averaged Spectrum")
-                                    fig = generate_spectrum_preview(
-                                        averaged_fid,
-                                        sw,
-                                        mhz,
-                                        indsignal_start=indsignal_start,
-                                        indsignal_end=indsignal_end,
-                                        pts_noise=pts_noise,
-                                        xlim=xlim if "xlim" in locals() else None,
-                                    )
-                                    st.pyplot(fig)
-                                    plt.close()
-
-                                    # Only show drift plots if perturbation is enabled
-                                    if use_perturbation:
-                                        st.subheader("Perturbed Parameters")
-                                        fig2 = plot_drift_arrays(
-                                            ak_drift_arr,
-                                            dk_drift_arr,
-                                            freq_drift_arr,
-                                            phase_drift_arr,
-                                        )
-                                        st.pyplot(fig2)
-                                        plt.close()
-
-                            else:  # All Transients (2D)
-                                # Save all transients (similar to batch mode)
-                                npy_trans_path = os.path.join(
-                                    temp_dir, f"{sim_filename}_transients.npy"
-                                )
-                                np.save(npy_trans_path, transients_array)
-
-                                mat_trans_path = os.path.join(
-                                    temp_dir, f"{sim_filename}_transients.mat"
-                                )
-                                mat_success = save_fid_matlab(
-                                    transients_array, mat_trans_path
-                                )
-
-                                st.success(
-                                    f"Generated {num_transients} transients! Output as 2D array."
-                                )
-
-                                # Download links
-                                st.subheader("Download All Transients")
-                                col1, col2 = st.columns(2)
-                                with col1:
-                                    with open(npy_trans_path, "rb") as f:
-                                        trans_data = f.read()
-                                    st.markdown(
-                                        get_download_link_data(
-                                            trans_data,
-                                            f"{sim_filename}_transients.npy",
-                                            "Download All Transients (NPY)",
-                                        ),
-                                        unsafe_allow_html=True,
-                                    )
-                                with col2:
-                                    if mat_success:
-                                        with open(mat_trans_path, "rb") as f:
-                                            mat_data = f.read()
-                                        st.markdown(
-                                            get_download_link_data(
-                                                mat_data,
-                                                f"{sim_filename}_transients.mat",
-                                                "Download All Transients (MAT)",
-                                            ),
-                                            unsafe_allow_html=True,
-                                        )
-
-                                # Preview
-                                if show_preview:
-                                    st.subheader("Preview of All Transients")
-                                    fig = generate_spectrum_preview(
-                                        transients_array,
-                                        sw,
-                                        mhz,
-                                        indsignal_start=indsignal_start,
-                                        indsignal_end=indsignal_end,
-                                        pts_noise=pts_noise,
-                                        xlim=xlim if "xlim" in locals() else None,
-                                    )
-                                    st.pyplot(fig)
-                                    plt.close()
-
-                                    # Only show drift plots if perturbation is enabled
-                                    if use_perturbation:
-                                        st.subheader("Perturbed Parameters")
-                                        fig2 = plot_drift_arrays(
-                                            ak_drift_arr,
-                                            dk_drift_arr,
-                                            freq_drift_arr,
-                                            phase_drift_arr,
-                                        )
-                                        st.pyplot(fig2)
-                                        plt.close()
-
-                                        # For Debug. Chu-Yu wants the frequency drift not alter the first point phase
-                                        # st.subheader("First Point Phase")
-                                        # fig3 = plot_first_point_phase(transients_array)
-                                        # st.pyplot(fig3)
-                                        # plt.close()
-
-                        # Clean up
-                        os.unlink(pk_path_sim)
-
-                    except Exception as e:
-                        st.error(f"Error during FID simulation: {str(e)}")
-                        if "pk_path_sim" in locals():
-                            os.unlink(pk_path_sim)
-
-    # Add reset demo mode button if in demo mode (only for FID Simulation mode)
-    if (
-        simulation_mode
-        and "demo_mode" in st.session_state
-        and st.session_state.demo_mode
-    ):
-        st.markdown("---")
-        if st.button("Exit Demo Mode", type="primary"):
-            if "demo_mode" in st.session_state:
-                del st.session_state.demo_mode
-            st.rerun()
+        fitting_page(pk_csv, mhz, sw, deadtime, demo_mode)
 
 
 if __name__ == "__main__":
