@@ -119,6 +119,22 @@ def test_phase_wrapped_into_own_bounds():
     assert -180 <= result.loc["Peak_A", "phase(deg)"] < 0
 
 
+def test_simulated_noise_is_complex():
+    """Noise was only added to the real part of the FID."""
+    pure = np.full(200000, 3 + 4j)
+    np.random.seed(0)
+    noisy = pyAMARES.add_noise_FID(pure, snr_target=20)
+    noise = noisy - pure
+    # |pure| = 5, so the SD of the complex noise is 5 / 20, split over two channels
+    expected = 5 / 20 / np.sqrt(2)
+    np.testing.assert_allclose(
+        [noise.real.std(), noise.imag.std()], expected, rtol=0.01
+    )
+    assert abs(np.corrcoef(noise.real, noise.imag)[0, 1]) < 0.01
+    snr = pyAMARES.fidSNR(noisy, indsignal=(0, len(pure)), pts_noise=len(pure))
+    np.testing.assert_allclose(snr, 20, rtol=0.01)
+
+
 # Creates a file called "marker" in the working directory if it is ever run as Python code
 PAYLOAD = "__import__('pathlib').Path('marker').touch()"
 

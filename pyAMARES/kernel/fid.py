@@ -350,7 +350,9 @@ def fidSNR(fid, indsignal=(0, 10), pts_noise=200):
 
 def add_noise_FID(purefid, snr_target, indsignal=(0, 10), pts_noise=200):
     """
-    Adds Gaussian white noise to a pure FID signal to achieve a target SNR
+    Adds complex Gaussian white noise to a pure FID signal to achieve a target SNR
+
+    The real and imaginary parts get independent noise with the same standard deviation.
 
     Args:
         purefid (numpy.ndarray): simulated pure FID signal
@@ -362,9 +364,10 @@ def add_noise_FID(purefid, snr_target, indsignal=(0, 10), pts_noise=200):
     """
     s1, s2 = indsignal
     signal_p = np.mean(np.abs(purefid[s1:s2]))
-    noise_std = signal_p / snr_target
-    noise = np.random.normal(0, noise_std, purefid.shape)
-    noisy_fid = purefid + noise
+    # fidSNR uses the SD of the complex noise, which is sqrt(2) times the SD per channel
+    noise_std = signal_p / snr_target / np.sqrt(2)
+    noise_real, noise_imag = np.random.normal(0, noise_std, (2, *purefid.shape))
+    noisy_fid = purefid + noise_real + 1j * noise_imag
     return noisy_fid
 
 

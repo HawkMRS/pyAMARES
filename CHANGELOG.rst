@@ -1,6 +1,12 @@
 Latest Changes
 --------------
 
+Unreleased
+~~~~~~~~~~
+
+**Fixed**
+  - ``add_noise_FID``, and so ``simulate_fid`` with an ``snr_target``, adds noise to both the real and the imaginary part of the FID. It only added noise to the real part. The total noise is unchanged, so the SNR measured by ``fidSNR`` still matches ``snr_target``, but simulated FIDs and the results of fitting them differ from earlier versions.
+
 Web interface (unreleased)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
