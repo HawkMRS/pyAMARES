@@ -186,7 +186,8 @@ def create_pmatrix(pkpd, verbose=False, ifplot=False):
         ifplot (bool): Flag to enable plotting of the P-matrix.
 
     Returns:
-        numpy.ndarray: Transposed P-matrix representing the relationships between parameters.
+        numpy.ndarray: Transposed P-matrix representing the relationships between parameters, with
+          one row per parameter and one column per free parameter. The rows of fixed parameters are zero.
     """
     # Extract parameter indices and expressions for Equation 3 in the
     # Reference. S Cavassila et al NMR Biomed. 2001 Jun;14(4):278-83
@@ -201,34 +202,19 @@ def create_pmatrix(pkpd, verbose=False, ifplot=False):
         sympy.diff(sympy_parser.parse_expr(expr)).evalf()
         for expr in pkpd[pkpd.expr.notna()]["expr"]
     ]
-    Pmatrix = np.zeros((len(pkpd[pkpd["vary"]]), len(pkpd)))  # all vs free parameters
-    freepd = pkpd[pkpd["vary"]].copy()  # Create a copy to avoid SettingWithCopyWarning
-    freepd["newid"] = np.arange(len(freepd))
-    pkpd2 = pkpd.copy()
-    pkpd2["newid"] = freepd[
-        "newid"
-    ]  # pass freepd ID to all ID. ID will be NaNs for fixed variables
-    pm_index2 = pkpd2.iloc[pm_index]["newid"].to_list()
-    if np.all(np.isnan(pm_index2)):  # If all NaN
-        logger.warning(
-            "pm_index are all NaNs, return None so that P matrix is a identity matrix!"
-        )
-        return None
-    # pm_index = [int(x) for x in pm_index2]
-    pm_index = [int(x) for x in pm_index2 if not np.isnan(x)]
+    links = dict(zip(pl_index, zip(pm_index, plm)))
+    free_index = pkpd.index[pkpd["vary"]]
 
-    # Fill the diagonal for free parameters
-    for ind in freepd.index:
-        if verbose:
-            logger.debug(f"ind={ind} newid={freepd.loc[ind]['newid']}")
-        Pmatrix[freepd.loc[ind]["newid"], ind] = 1.0
+    def derivatives(ind):
+        """Derivatives of one parameter with respect to each free parameter"""
+        if ind in links:  # Follow the link, the other parameter may be linked too
+            pm, partial_d = links[ind]
+            if verbose:
+                logger.debug(f"x={ind} y={pm} partial_d={partial_d}")
+            return float(partial_d) * derivatives(pm)
+        return (free_index == ind).astype(float)  # All zeros for fixed parameters
 
-    # Fill in partial derivatives for parameter relationships
-    for x, y, partial_d in zip(pl_index, pm_index, plm):
-        if verbose:
-            logger.debug(f"x={x} y={y} partial_d={partial_d}")
-
-        Pmatrix[y, x] = partial_d
+    Pmatrix = np.array([derivatives(ind) for ind in pkpd.index]).T
     if ifplot:
         plt.title("Prior Knowledge Matrix")
         plt.imshow(Pmatrix, aspect="auto")
