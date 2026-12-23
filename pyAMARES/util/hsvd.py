@@ -6,25 +6,13 @@ import numpy as np
 import pandas as pd
 import scipy
 from lmfit import Parameters
-
-from ..util.visualization import preview_HSVD
-
-if int(np.__version__.split(".")[0]) < 2:  # Check if numpy version is less than 2.0
-    try:
-        import hlsvdpro as hlsvd
-    except ImportError:
-        from ..libs import hlsvd
-else:
-    # For NumPy 2.0+, skip hlsvdpro and use the local implementation directly.
-    # 2025-03-20
-    from ..libs import hlsvd
+from loguru import logger
 
 from ..kernel.fid import Compare_to_OXSA, equation6, interleavefid, uninterleave
 from ..kernel.lmfit import parameters_to_dataframe
+from ..libs import hlsvd
 from ..libs.hlsvd import create_hlsvd_fids
-from ..libs.logger import get_logger
-
-logger = get_logger(__name__)
+from ..util.visualization import preview_HSVD
 
 
 def HSVDp0(hsvdfid, timeaxis, ppm, MHz=120, ifplot=True):
@@ -161,14 +149,8 @@ def hsvd_initialize_parameters(temp_to_unfold, allpara_hsvd=None, g_global=0.0):
                     var_name
                 ].vary:  # v0.23c, HSVDinitializer only changes varying parameters
                     if var_name.startswith("ak") and var < 0:
-                        # print(
-                        #     "Warning ak for %s %s is negative!, Make it positive
-                        # and flip the phase!"
-                        #     % (peak_name, var)
-                        # )
                         logger.warning(
-                            "ak for %s %s is negative!, Make it positive and flip the "
-                            "phase!" % (peak_name, var)
+                            f"ak for {peak_name} {var} is negative! Making it positive and flipping the phase!"
                         )
                         allpara_hsvd[var_name].set(value=np.abs(var))
                         # Flip the phase
@@ -194,23 +176,36 @@ def uniquify_dataframe(df):
         pandas.DataFrame: A DataFrame where for each unique ``name``, only the entry with the maximum absolute
                           ``ak`` value retains its name, and others have their ``name`` set to NaN.
     """
+    pd_version = tuple(int(x) for x in pd.__version__.split(".")[:2])
 
-    def process_group(group):
-        if len(group) > 1:
-            # Find the index of the row with the max absolute 'ak' value
-            max_ak_idx = group["ak"].abs().idxmax()
-            # Set 'name' to NaN for all other rows
-            group.loc[group.index != max_ak_idx, "name"] = np.nan
-        return group
+    if pd_version >= (3, 0):
+        # pandas 3.0+: grouping column excluded from apply, use index-based approach
+        df = df.copy()
+        non_nan_mask = df["name"].notna()
+        idx_to_keep = (
+            df.loc[non_nan_mask]
+            .groupby("name")["ak"]
+            .apply(lambda x: x.abs().idxmax())
+            .values
+        )
+        df.loc[non_nan_mask & ~df.index.isin(idx_to_keep), "name"] = np.nan
+        return df
+    else:
+        # pandas 2.x: original approach with copy fix
+        def process_group(group):
+            if len(group) > 1:
+                group = group.copy()
+                max_ak_idx = group["ak"].abs().idxmax()
+                group.loc[group.index != max_ak_idx, "name"] = np.nan
+            return group
 
-    df_non_nan = (
-        df[df["name"].notna()].groupby("name", group_keys=False).apply(process_group)
-    )
-
-    df_nan = df[df["name"].isna()]
-    result_df = pd.concat([df_non_nan, df_nan]).sort_index()
-
-    return result_df
+        df_non_nan = (
+            df[df["name"].notna()]
+            .groupby("name", group_keys=False)
+            .apply(process_group)
+        )
+        df_nan = df[df["name"].isna()]
+        return pd.concat([df_non_nan, df_nan]).sort_index()
 
 
 def HSVDinitializer(
@@ -262,14 +257,12 @@ def HSVDinitializer(
         )
         plist.append(p2)
         if verbose:
-            # print("fitted p0", p2)
-            logger.debug("fitted p0 %s" % p2)
+            logger.debug(f"fitted p0 {p2}")
 
     p_pd = pd.DataFrame(np.array(plist))
     p_pd.columns = ["ak", "freq", "dk", "phi", "g"]
     if verbose:
-        # print("Filtering peaks with linewidth broader than %i Hz" % lw_threshold)
-        logger.debug("Filtering peaks with linewidth broader than %i Hz" % lw_threshold)
+        logger.debug(f"Filtering peaks with linewidth broader than {lw_threshold} Hz")
     p_pd = p_pd[p_pd["dk"] < lw_threshold]  # filter out too broadened peaks
     p_pd["g"] = (
         fid_parameters.g_global
@@ -279,7 +272,9 @@ def HSVDinitializer(
     if fitting_parameters is None:
         # Initialize parameters when there is no prior knowledge
         temp_to_unfold = assign_hsvd_peaks(p_pd, None)
+        print("temp_to_unfold before uniquify:", temp_to_unfold)
         temp_to_unfold = uniquify_dataframe(temp_to_unfold)
+        print("temp_to_unfold after uniquify:", temp_to_unfold)
         allpara_hsvd = hsvd_initialize_parameters(
             temp_to_unfold.dropna(subset=["name"]),
             None,
@@ -305,7 +300,9 @@ def HSVDinitializer(
             ax,
             hsvdarr,
             fid_parameters.Hz,
-            temp_to_unfold,
+            # hsvdarr columns are positional, while temp_to_unfold keeps the HSVD
+            # component labels (with gaps where broad components were dropped)
+            temp_to_unfold.reset_index(drop=True),
             xlim=fid_parameters.xlim_Hz,
             title="HSVD optimized parameters",
             xlabel="Hz",

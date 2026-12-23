@@ -1,16 +1,78 @@
 import argparse
+import ast
+import operator
 import re
 from copy import deepcopy
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from lmfit import Parameters
 
-from ..libs.logger import get_logger
+# Disable automatic string dtype inference for pandas 3.0 and above
+if hasattr(pd.options, "future") and hasattr(pd.options.future, "infer_string"):
+    pd.options.future.infer_string = False
+
+from lmfit import Parameters
+from loguru import logger
+
 from .fid import fft_params
 
-logger = get_logger(__name__)
+# The only operators allowed in the cells of a prior knowledge file
+_ARITHMETIC_OPERATORS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+def _safe_arithmetic(expr):
+    """
+    Evaluate a numeric expression from a prior knowledge file without ``eval()``.
+
+    Prior knowledge files are shared between users, so their cells must never run as Python code (Issue #20).
+    Only numbers, ``+ - * /`` and parentheses are accepted.
+
+    Args:
+        expr (str): The expression, e.g. ``-16.15-(15/120.0)``.
+
+    Returns:
+        int or float: The value of the expression.
+
+    Raises:
+        ValueError: If the expression contains anything else, such as a name or a function call.
+        SyntaxError: If the expression cannot be parsed.
+    """
+
+    def evaluate(node):
+        # type() instead of isinstance() because bool is a subclass of int
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return node.value
+        if isinstance(node, ast.BinOp) and type(node.op) in _ARITHMETIC_OPERATORS:
+            return _ARITHMETIC_OPERATORS[type(node.op)](
+                evaluate(node.left), evaluate(node.right)
+            )
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _ARITHMETIC_OPERATORS:
+            return _ARITHMETIC_OPERATORS[type(node.op)](evaluate(node.operand))
+        raise ValueError(f"Only numbers and + - * / ( ) are allowed, got {expr!r}")
+
+    return evaluate(ast.parse(expr.strip(), mode="eval").body)
+
+
+def safe_convert_to_numeric(x):
+    try:
+        res = pd.to_numeric(x, errors="raise")
+        # Ensure float64 to prevent LossySetitemError in pandas 2.2+
+        if isinstance(res, pd.Series):
+            if np.issubdtype(res.dtype, np.number):
+                return res.astype(float)
+        elif isinstance(res, (int, float, np.number)) and not isinstance(res, bool):
+            return float(res)
+        return res
+    except (ValueError, TypeError):
+        return x
 
 
 def refindall(expr):
@@ -60,7 +122,7 @@ def evaluate_expression_with_units(expr, row, MHz):
             part_value = str(row[part])
             new_expr = new_expr.replace(part, part_value)
     try:
-        return eval(new_expr)
+        return _safe_arithmetic(new_expr)
     except Exception:
         # Return the original expression if evaluation fails
         return expr
@@ -88,7 +150,7 @@ def extractini(pk, MHz=120.0):
                     df.at[idx, col], df.loc[idx], MHz
                 )
 
-    df = df.apply(pd.to_numeric, errors="ignore")
+    df = df.apply(safe_convert_to_numeric)
 
     return df
 
@@ -172,6 +234,11 @@ def unitconverter(df_ini, MHz=120.0):
         pandas.DataFrame: A DataFrame with converted unit values in specified rows.
     """
     df = deepcopy(df_ini)
+    # By this point the values should only be numeric. Convert every column to
+    # float64 so the in-place updates below keep their dtype (no LossySetitemError
+    # on pandas 3) and initial values are not rounded to float32, which can steer
+    # ill-conditioned fits to a different minimum.
+    df = df.apply(pd.to_numeric, errors="raise").astype(float)
     if "chemicalshift" in df.index:
         df.loc["chemicalshift", df.notna().loc["chemicalshift"]] *= MHz
 
@@ -180,10 +247,62 @@ def unitconverter(df_ini, MHz=120.0):
 
     if "phase" in df.index:
         df.loc["phase", df.notna().loc["phase"]] = np.deg2rad(
-            df.loc["phase"][df.notna().loc["phase"]].astype(float)
+            df.loc["phase"][df.notna().loc["phase"]]
         )
 
+    # Alternative proposed in PR #19 (Issue #17), kept for reference but not used:
+    # it casts only columns that are already numeric to float64, so object columns
+    # skip validation (e.g. a non-numeric amplitude passes through silently) and
+    # stay object dtype.
+    #
+    # for col in df.columns:
+    #     if np.issubdtype(df[col].dtype, np.number):
+    #         df[col] = df[col].astype(float)
+    # if "chemicalshift" in df.index:
+    #     mask = df.notna().loc["chemicalshift"]
+    #     if mask.any():
+    #         df.loc["chemicalshift", mask] = df.loc["chemicalshift", mask].astype(
+    #             float
+    #         ) * float(MHz)
+    # if "linewidth" in df.index:
+    #     mask = df.notna().loc["linewidth"]
+    #     if mask.any():
+    #         df.loc["linewidth", mask] = df.loc["linewidth", mask].astype(
+    #             float
+    #         ) * float(np.pi)
+    # if "phase" in df.index:
+    #     mask = df.notna().loc["phase"]
+    #     if mask.any():
+    #         df.loc["phase", mask] = np.deg2rad(df.loc["phase"][mask].astype(float))
+
     return df
+
+
+def _parse_bound_cell(cell):
+    """
+    Parse one bounds cell: ``(lower, upper)``, ``(lower,`` or ``, upper)``.
+
+    Args:
+        cell (str): The cell text, starting with ``(`` and/or ending with ``)``.
+
+    Returns:
+        tuple: The lower and upper bounds. A missing side is NaN.
+
+    Raises:
+        ValueError: If the cell is not in one of these forms, or a bound is not numeric.
+    """
+    try:
+        if cell.startswith("(") and cell.endswith(")"):
+            lower, upper = cell[1:-1].split(",")
+            return _safe_arithmetic(lower), _safe_arithmetic(upper)
+        if cell.startswith("("):
+            return _safe_arithmetic(cell[1:].strip().rstrip(",")), np.nan
+        return np.nan, _safe_arithmetic(cell[:-1].strip().lstrip(","))
+    except Exception as e:
+        raise ValueError(
+            f"Invalid bounds {cell!r} in the prior knowledge file. Use numbers as in '(lower, upper)', "
+            "and leave out a side that has no limit, as in '(0,' or ',100)'."
+        ) from e
 
 
 def parse_bounds(df):
@@ -200,6 +319,9 @@ def parse_bounds(df):
     Returns:
         df_lb (pandas.DataFrame): A DataFrame containing the parsed lower bounds.
         df_ub (pandas.DataFrame): A DataFrame containing the parsed upper bounds.
+
+    Raises:
+        ValueError: If a bound is not numeric.
     """
     df_bounds = deepcopy(df.iloc[7:])
     df_lb = pd.DataFrame(index=df_bounds.index, columns=df_bounds.columns)
@@ -207,35 +329,15 @@ def parse_bounds(df):
 
     for col in df_bounds.columns:
         for idx in df_bounds.index:
-            if (
-                isinstance(df_bounds.at[idx, col], str)
-                and df_bounds.at[idx, col].startswith("(")
-                and df_bounds.at[idx, col].endswith(")")
-            ):
-                lb, ub = eval(df_bounds.at[idx, col])
+            cell = df_bounds.at[idx, col]
+            if isinstance(cell, str) and (cell.startswith("(") or cell.endswith(")")):
+                lb, ub = _parse_bound_cell(cell)
                 df_lb.at[idx, col] = lb
-                df_ub.at[idx, col] = ub
-            elif (
-                isinstance(df_bounds.at[idx, col], str)
-                and df_bounds.at[idx, col].startswith("(")
-                and (not df_bounds.at[idx, col].endswith(")"))
-            ):
-                lb = eval(df_bounds.at[idx, col].replace("(", "").replace(",", ""))
-                df_lb.at[idx, col] = lb
-                # df_ub.at[idx, col] = df_bounds.at[idx, col]
-                df_ub.at[idx, col] = np.nan
-            elif (
-                isinstance(df_bounds.at[idx, col], str)
-                and (not df_bounds.at[idx, col].startswith("("))
-                and df_bounds.at[idx, col].endswith(")")
-            ):
-                ub = eval(df_bounds.at[idx, col].replace(",", "").replace(")", ""))
-                df_lb.at[idx, col] = np.nan
                 df_ub.at[idx, col] = ub
             else:
                 # If the cell is NaN or None, keep it as is
-                df_lb.at[idx, col] = df_bounds.at[idx, col]
-                df_ub.at[idx, col] = df_bounds.at[idx, col]
+                df_lb.at[idx, col] = cell
+                df_ub.at[idx, col] = cell
 
     return df_lb, df_ub
 
@@ -251,32 +353,29 @@ def assert_peak_format(input_str):
     """
     msg = "Error! The peak name can only use numbers as a suffix for multiplet peaks separated by J-coupling."
     if re.search(r"\.\d+$", input_str):
-        logger.info(msg)
+        logger.error(msg)
         raise ValueError(
-            "The peak name %s cannot end with a floating-point number!" % input_str
+            f"The peak name {input_str} cannot end with a floating-point number!"
         )
     if re.search(r"\d+[\D]", input_str) or re.search(r"^\d+", input_str):
-        logger.info(msg)
+        logger.error(msg)
         raise ValueError(
-            "The peak name %s cannot contain numbers at the beginning or in the middle!"
-            % input_str
+            f"The peak name {input_str} cannot contain numbers at the beginning or in the middle!"
         )
 
 
 def find_header_row(filename, comment_char="#"):
     """Determine the index of the first non-commented line."""
     with open(filename, "r") as file:
-        logger.info("Checking comment lines in the prior knowledge file")
+        logger.debug("Checking comment lines in the prior knowledge file")
         for i, line in enumerate(file):
             if "#" in line:
-                logger.info("Comment: in line %d: %s", i, line)
+                logger.debug(f"Comment: in line {i}: {line}")
     with open(filename, "r") as file:
         for i, line in enumerate(file):
             processedline = line.replace('"', "").replace("'", "").strip()
             if not processedline.startswith(comment_char):
                 return i
-            # else:
-            #     print("Comment:", processedline)
     return None  # Return None if all lines are comments or file is empty
 
 
@@ -316,26 +415,37 @@ def generateparameter(
         )
     else:
         raise NotImplementedError("file format must be Excel (xlsx) or CSV!")
-    pk = pk.applymap(
-        lambda x: pd.to_numeric(x, errors="ignore")
-    )  # To be compatible with CSV
 
+    def backward_compatible_map(df, func):
+        # Check if the newer 'map' method exists (pandas >= 2.1.0)
+        if hasattr(df, "map"):
+            return df.map(func)
+        # Fallback to the older 'applymap' (pandas < 2.1.0)
+        elif hasattr(df, "applymap"):
+            return df.applymap(func)  # type: ignore
+        else:
+            raise AttributeError(
+                "Pandas DataFrame has neither 'map' nor 'applymap' method."
+            )
+
+    pk = backward_compatible_map(pk, safe_convert_to_numeric)
     peaklist = pk.columns.to_list()  # generate a peak list directly from the
     [assert_peak_format(x) for x in peaklist]
     dfini = extractini(pk, MHz=MHz)  # Parse initial values
     dfini2 = unitconverter(
         dfini, MHz=MHz
     )  # Convert ppm to Hz, convert FWHM to dk, convert degree to radians.
-    # print(f"{dfini2=}")
     df_lb, df_ub = parse_bounds(pk)  # Parse bounds
     df_expr = extract_expr(pk, MHz=MHz)  # Parse expression
     df_lb2 = unitconverter(df_lb, MHz=MHz)
     df_ub2 = unitconverter(df_ub, MHz=MHz)
+    # Make sure the bounds are numeric
+    df_lb2 = backward_compatible_map(df_lb2, safe_convert_to_numeric)
+    df_ub2 = backward_compatible_map(df_ub2, safe_convert_to_numeric)
     if g_global is False:
-        logger.info(
-            "Parameter g will be fit with the initial value set in the file %s" % fname
+        logger.debug(
+            f"Parameter g will be fit with the initial value set in the file {fname}"
         )
-        # print(f"Parameter g will be fit with the initial value set in the file {fname}")
     allpara = Parameters()
     for peak in dfini2.columns:
         for i, para in enumerate(paramter_prefix):
@@ -344,6 +454,11 @@ def generateparameter(
             lval = df_lb2[peak].iloc[i]
             uval = df_ub2[peak].iloc[i]
             expr = df_expr[peak].iloc[i]
+
+            # --- FIX: Ensure expr is None if it evaluates to NaN ---
+            if pd.isna(expr):
+                expr = None
+
             # Handle NaN values for bounds
             if np.isnan(lval):
                 lval = -np.inf
@@ -351,7 +466,7 @@ def generateparameter(
                 uval = np.inf
             name = para + "_" + peak
             if (para == "ak") and scale_amplitude != 1.0:
-                logger.info(f"scale {name} from {val} to {val * scale_amplitude}")
+                logger.debug(f"scale {name} from {val} to {val * scale_amplitude}")
                 val = val * scale_amplitude
                 lval = lval * scale_amplitude
                 uval = uval * scale_amplitude
@@ -443,13 +558,19 @@ def initialize_FID(
         g_global (float, optional): Global value for the ``g`` parameter. Defaults to 0.0. If set to False,
         the g values specified in the prior knowledge will be used.
         lb (float, optional): Line broadening parameter in Hz, used for spectrum visualization. Defaults to 2.0.
-        carrier (float, optional): The carrier frequency in ppm, often used for water (4.7 ppm) or other reference metabolite such as Phosphocreatine (0 ppm).
+        carrier (float, optional): The carrier frequency in ppm, i.e. the ppm value at the center of the acquired
+          spectrum, often water (4.7 ppm) for 1H or another reference metabolite such as Phosphocreatine (0 ppm) for 31P.
+          The FID is shifted by ``carrier * MHz`` Hz so that its frequencies match the absolute ppm values in the prior
+          knowledge, which is not changed. With ``fid=None``, it has no effect on ``initialParams``. To fit an FID made by
+          ``simulate_fid``, pass the same ``carrier`` to both functions.
         ppm_offset (float, optional): Adjust the ppm in priorknowledgefile. Default 0 ppm
         noise_var (str or float): Method or value used to estimate the noise variance in the data. Options include:
 
             - ``OXSA``: Uses the default noise variance estimation method employed by OXSA. See ``pyAMARES.util.crlb.evaluateCRB`` for details.
             - ``jMRUI``: Employs the default noise variance estimation method used by jMRUI.
-            - A float value: Directly specifies the noise variance calculated externally.
+            - A float value: Directly specifies the noise variance calculated externally, as the time-domain
+              variance of one (real or imaginary) channel of the FID. It is also used for the ``SNR`` column
+              of the results instead of the FID-tail noise estimate.
 
         delta_phase (float, optional): Additional phase shift (in degrees) to be applied to the prior knowledge phase values. Defaults to 0.0.
 
@@ -467,16 +588,14 @@ def initialize_FID(
     deadtime = float(deadtime)
     dwelltime = 1.0 / sw
     if truncate_initial_points > 0:
-        logger.info(
-            "Truncating %i points from the beginning of the FID signal"
-            % truncate_initial_points
+        logger.debug(
+            f"Truncating {truncate_initial_points} points from the beginning of the FID signal"
         )
         deadtime_old = deadtime * 1.0
         deadtime = deadtime + truncate_initial_points * dwelltime
         fid = fid[truncate_initial_points:]
-        logger.info(
-            "The deadtime is changing from %f seconds to %f seconds"
-            % (deadtime_old, deadtime)
+        logger.debug(
+            f"The deadtime is changing from {deadtime_old} seconds to {deadtime} seconds"
         )
     fidpt = len(fid)
     # TD = fidpt * 2
@@ -484,21 +603,19 @@ def initialize_FID(
 
     ppm = np.linspace(-sw / 2, sw / 2, fidpt) / np.abs(MHz)
     Hz = np.linspace(-sw / 2, sw / 2, fidpt)
-    # print(f"{sw=}")
-    # print(f"{np.max(ppm)=} {np.min(ppm)=}")
-    # print(f"{np.max(Hz)=} {np.min(Hz)=}")
-    # print(f"{-sw/2=}")
 
     opts = argparse.Namespace()
     opts.deadtime = deadtime
-    opts.timeaxis = np.arange(0, dwelltime * fidpt, dwelltime) + deadtime
+    # np.arange(fidpt) * dwelltime always has fidpt points; np.arange(0, dwelltime * fidpt, dwelltime)
+    # can return fidpt + 1 points due to floating-point rounding
+    opts.timeaxis = np.arange(fidpt) * dwelltime + deadtime
     # opts.timeaxis = np.linspace(deadtime, at, fidpt)
     opts.carrier = carrier  # 4.7 for water, 0 for PCr
     if flip_axis:
         # This must be done before the shifting FID for carrier.
         fid = np.conj(fid)
     if carrier != 0:
-        logger.info("Shift FID so that center frequency is at %s ppm!" % carrier)
+        logger.debug(f"Shift FID so that center frequency is at {carrier} ppm!")
         fid = fid * np.exp(1j * 2 * np.pi * carrier * MHz * opts.timeaxis)
         # ppm = ppm + carrier
         # Hz = Hz + carrier / np.abs(MHz)
@@ -533,6 +650,8 @@ def initialize_FID(
     plotParameters.ifphase = (
         False  # 0 and 1st order phasing. Do not phase unless otherwise turned on
     )
+    # Absorptive lineshape for the fitted components in the bottom panel of plotAMARES
+    plotParameters.ifphase_components = False
 
     opts.plotParameters = plotParameters  # Make obj plotParameters part of opts
 
@@ -559,7 +678,7 @@ def initialize_FID(
             timeaxis=opts.timeaxis, params=opts.initialParams, fid=True
         )
         if ppm_offset != 0:
-            logger.info("Shifting the ppm by ppm_offset=%2.2f ppm" % ppm_offset)
+            logger.debug(f"Shifting the ppm by ppm_offset={ppm_offset:.2f} ppm")
             for p in opts.initialParams:
                 if p.startswith("freq"):
                     hz_offset = opts.ppm_offset * opts.MHz
@@ -571,26 +690,18 @@ def initialize_FID(
                         opts.initialParams[p].max is not None
                     ):  # Check if there's an upper bound set
                         opts.initialParams[p].max += hz_offset
-                    logger.info(
-                        "before opts.initialParams[%s].value=%s"
-                        % (p, opts.initialParams[p].value)
+                    logger.debug(
+                        f"before opts.initialParams[{p}].value={opts.initialParams[p].value}"
                     )
-                    logger.info(
-                        "new value should be opts.initialParams[%s].value + opts.ppm_offset * opts.MHz=%s"
-                        % (p, opts.initialParams[p].value + opts.ppm_offset * opts.MHz)
+                    logger.debug(
+                        f"new value should be opts.initialParams[{p}].value + opts.ppm_offset * opts.MHz="
+                        f"{opts.initialParams[p].value + opts.ppm_offset * opts.MHz}"
                     )
-
-                    # print(f"before {opts.initialParams[p].value=}")
-                    # print(
-                    #     f"new value should be {opts.initialParams[p].value + opts.ppm_offset * opts.MHz=}"
-                    # )
                     opts.initialParams[p].value = (
                         opts.initialParams[p].value + hz_offset
                     )
-                    # print(f"after {opts.initialParams[p].value=}")
-                    logger.info(
-                        "after opts.initialParams[%s].value=%s"
-                        % (p, opts.initialParams[p].value)
+                    logger.debug(
+                        f"after opts.initialParams[{p}].value={opts.initialParams[p].value}"
                     )
 
         opts.allpara = opts.initialParams  # obsolete API, will be removed
@@ -610,12 +721,12 @@ def initialize_FID(
         plt.xlabel("ppm")
         plt.show()
         if priorknowledgefile is not None:
-            logger.info("Printing the Prior Knowledge File %s" % priorknowledgefile)
+            logger.debug(f"Printing the Prior Knowledge File {priorknowledgefile}")
             try:
                 from IPython.display import display
 
                 display(opts.PK_table)  # display table
             except ImportError:
-                logger.info(opts.PK_table)
+                logger.debug(opts.PK_table)
 
     return opts

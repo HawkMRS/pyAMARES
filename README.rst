@@ -21,7 +21,7 @@ Getting Started
 Requirements
 ------------
 
-.. image:: https://img.shields.io/badge/Python->%3D3.6%2C%203.8+-blue.svg
+.. image:: https://img.shields.io/badge/Python-3.8+%20(3.11+%20recommended)-blue.svg
    :target: https://python.org
    :alt: Python Version
 
@@ -30,7 +30,19 @@ Requirements
    :alt: Ruff
 
 .. note::
-   PyAMARES requires Python 3.6 or newer. We recommend using Python 3.8 or newer. If you are using an older version of Python, you will need to upgrade to use pyAMARES.
+   PyAMARES requires Python 3.8 or newer. We recommend using Python 3.11 or newer. If you are using an older version of Python, you will need to upgrade to use pyAMARES.
+
+.. warning::
+
+      If you require Python 3.6 or 3.7 compatibility for older systems, please use the ``legacy2025`` branch (version 0.3.29):
+   
+   .. code-block:: bash
+   
+      python -m pip install git+https://github.com/HawkMRS/pyAMARES.git@legacy2025#egg=pyAMARES
+
+   The legacy branch is maintained for critical bug fixes only. For the latest features and improvements, 
+   we strongly recommend upgrading to Python 3.11 or newer.
+
 
 Installation
 ------------

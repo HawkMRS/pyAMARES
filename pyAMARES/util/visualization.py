@@ -46,12 +46,13 @@ def preview_HSVD(ax, hsvdarr, ppm, p_pd, xlim=None, title="", xlabel=None):
 
     for i in p_pd.index:
         currentspec = np.real(ng.proc_base.fft(hsvdarr[:, i]))
-        ax.plot(ppm, currentspec.real, color=color_list[i], ls="-", alpha=0.85)
-        ax.axvline(p_pd.loc[i]["freq"], color=color_list[i], ls="-.", alpha=0.2)
+        color = color_list[i % len(color_list)]  # cycle when there are >20 peaks
+        ax.plot(ppm, currentspec.real, color=color, ls="-", alpha=0.85)
+        ax.axvline(p_pd.loc[i]["freq"], color=color, ls="-.", alpha=0.2)
         ax.annotate(
             f"{p_pd.loc[i]['name']}",
             xy=(p_pd.loc[i]["freq"], currentspec[np.abs(currentspec).argmax()]),
-            color=color_list[i],
+            color=color,
             fontsize=18,
         )
 
@@ -94,6 +95,7 @@ def plot_fit(
             - sw (float): Spectral width in Hz.
             - xlim (tuple of float): Limits for the x-axis in ppm, for example, (10, -20).
             - ifphase (bool): turn on 0th and 1st order phasing.
+            - ifphase_components (bool, optional): show each fitted component in the bottom panel in absorptive lineshape (fitted phase and deadtime phase removed). Defaults to False.
 
     """
     if plotParameters is None:
@@ -168,15 +170,20 @@ def combined_plot(
             - sw (float): Spectral width in Hz.
             - xlim (tuple of float): Limits for the x-axis in ppm, for example, (10, -20).
             - ifphase (bool): turn on 0th and 1st order phasing.
+            - ifphase_components (bool, optional): show each fitted component in the bottom panel in absorptive lineshape (fitted phase and deadtime phase removed). Defaults to False.
 
           filename (str or None, optional): If provided, the figure will be saved to this file. Defaults to None.
     """
-    # print(f"{xlim=}")
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8), sharex=True)
+    fig, (ax1, ax2) = plt.subplots(
+        2,
+        1,
+        figsize=(10, 8),
+        sharex=True,
+        layout="constrained",  # For older matplotlib (<3.6.0) compatibility remove layout="constrained"
+    )
 
     plot_fit(ax1, fid, fid_fit, ppm, xlim, mode, label, plotParameters=plotParameters)
     preview_HSVD(ax2, hsvdarr, ppm, p_pd, xlim)
-    plt.tight_layout()
     plt.suptitle(title)
     plt.xlabel(xlabel)
     if filename is not None:

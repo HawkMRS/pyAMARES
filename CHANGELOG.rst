@@ -1,8 +1,9 @@
 Latest Changes
 --------------
 
-v0.3.32
-~~~~~~~
+Web interface (unreleased)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 **Added**
   - Added an ``override_constraints`` option to the simulation mode of the web interface. This allows users to override the constraints defined in the prior knowledge dataset.
   - Added clear indications in the web interface that simulating with target SNR=0 produces a noise-free ideal FID.
@@ -10,12 +11,140 @@ v0.3.32
 **Fixed**
   - Fixed a bug where frequency drift in the web interface affected the first point phase of the simulated FID.
 
+v0.3.38dev
+~~~~~~~~~~
+
+**Security**
+  - Prior knowledge files can no longer run Python code (`Issue #20`_). Cells in the bounds and initial value rows were passed to ``eval()``, so a crafted CSV or Excel file could run any command when it was loaded by ``initialize_FID`` or ``amaresFit``. These cells now accept only numbers, ``+ - * /`` and parentheses, plus peak names and ``Hz``/``ppm`` units in the initial values. Versions up to and including v0.3.37dev are affected; do not load prior knowledge files from untrusted sources with them.
+
+**Changed**
+  - Bounds that are not numeric raise a ``ValueError`` that shows the cell. This includes ``(0, np.inf)``, which used to work by accident; write ``(0,`` for a bound without an upper limit.
+
+Thanks to `@r3vpwnx`_ (Dilanka Kaushal Hewage) for reporting `Issue #20`_ and suggesting a patch.
+
+.. _Issue #20: https://github.com/HawkMRS/pyAMARES/issues/20
+.. _@r3vpwnx: https://github.com/r3vpwnx
+
+v0.3.37dev
+~~~~~~~~~~
+
+**Fixed**
+  - ``initialize_FID`` no longer raises ``ValueError: operands could not be broadcast together`` for some FID lengths, e.g. ``truncate_initial_points=8`` on a 250-point FID at ``sw=1250`` Hz. The time axis was built with ``np.arange(0, dwelltime * n, dwelltime)``, which returns ``n + 1`` points for some ``n`` due to floating-point rounding (287 of the lengths 1-4096 at 1250 Hz). It is now ``np.arange(n) * dwelltime``, with exactly ``n`` points and the same values. ``simulate_fid`` had the same bug and returned ``fid_len + 1`` points. The truncation debug message no longer swaps the old and new dead time.
+  - A numeric ``noise_var`` in ``initialize_FID`` (e.g. ``noise_var=1.156e5``), as documented, no longer raises ``AttributeError: 'float' object has no attribute 'startswith'`` in ``evaluateCRB``. An invalid ``noise_var`` now raises a ``ValueError`` naming the accepted values.
+  - ``fitAMARES(..., fit_range=...)`` no longer raises ``TypeError: default_objective() got an unexpected keyword argument 'fit_range'``. With the default ``objective_func``, ``objective_range`` is now used automatically, so this gives the same result as passing ``objective_func=pyAMARES.objective_range``. A custom ``objective_func`` without a ``fit_range`` argument raises a clear ``TypeError`` before fitting.
+  - ``filter_param_by_ppm`` selects peaks by exact name. It matched names by suffix, so keeping peak ``7`` also kept ``27`` and ``37`` (e.g. out-of-window HSVD components), and keeping ``Cr`` would also keep ``PCr``.
+  - ``report_amares`` wraps each reported phase into that peak's own phase bounds. It used the min/max over all peaks, so a ``(-360, 360)`` bound on one peak (e.g. water) turned a -69 deg phase on the others into 290 deg.
+
+**Changed**
+  - With a numeric ``noise_var``, the ``SNR`` column uses the noise SD ``sqrt(2 * noise_var)`` (complex SD from the per-channel variance) instead of the SD of the last 10% of the FID. The default ``noise_var='OXSA'`` and ``'jMRUI'`` are unchanged. The tail estimate assumes the FID has decayed to noise, so for short FIDs such as MRSI it underestimates the SNR; this is now documented in ``report_amares``. A numeric string such as ``noise_var='115600'``, which already worked for the CRLBs, also changes the SNR now.
+  - ``filter_param_by_ppm`` warns once per removed multiplet anchor and lists the freed parameters with their bounds. Its docstring documents the 100 Hz default ``delta`` (0.78 ppm at 127.7 MHz; use ``delta=0`` for a strict ppm range) and that lines tied to a removed anchor become free.
+  - The ``fit_range`` docstrings in ``fitAMARES`` and ``fitAMARES_kernel`` say that it is in ppm and that the CRLBs and SNR noise still use the whole FID.
+
+v0.3.36dev
+~~~~~~~~~~
+
+**Added**
+  - ``simulate_fid`` takes a ``carrier`` argument (ppm, default 0). If it is not 0, the simulated FID is shifted into the scanner frame, centered at ``carrier`` ppm, so it can be fitted with ``initialize_FID`` using the same ``carrier``. Before this, a simulated FID was always in the absolute frame and had to be fitted with ``carrier=0``, so passing the real-data value (e.g. 4.65 ppm for water-centered 1H) to ``initialize_FID`` shifted it twice and the fit failed.
+
+**Fixed**
+  - ``filter_fid_by_ppm`` applied the carrier shift twice when ``carrier`` is not 0. ``initialize_FID`` has already shifted ``opts.fid`` to absolute ppm, but the carrier was also subtracted from ``fit_ppm``, so the filter kept the wrong frequency band while the preview still shaded the requested range. Workflows with ``carrier=0``, including 31P, are unaffected. The ``MPFIR`` preview axis now includes ``carrier``.
+
+**Changed**
+  - Clarified the meaning of ``carrier`` in the ``initialize_FID``, ``simulate_fid`` and ``MPFIR`` docstrings and in the ``amaresFit --carrier`` help. ``carrier`` is the ppm value at the center of the acquired (scanner-frame) spectrum. ``initialize_FID`` shifts the FID to absolute ppm, and everything downstream (fitting, ``fit_range``, ``filter_fid_by_ppm``, ``filter_param_by_ppm``, HSVD) works in absolute ppm.
+
+v0.3.35dev
+~~~~~~~~~~
+
+**Added**
+  - New ``plotParameters.ifphase_components`` option (default ``False``) to show the fitted components in the bottom panel of ``plotAMARES`` in absorptive lineshape. The fitted phases are set to zero and the dead-time phase is removed for display only, and the fitted parameters are not changed. It is also available as ``--ifphase_components`` in ``amaresFit``. See the Fitting Result section of the "Getting Started - A Simple Example" page.
+
+**Fixed**
+  - ``generateparameter`` treats a NaN ``expr`` as ``None``, which pandas 3 can produce for empty expression cells (`Issue #17`_). The pandas 2.2+/3.0 ``LossySetitemError`` reported there was already fixed in v0.3.34dev.
+  - ``preview_HSVD`` no longer raises ``IndexError: list index out of range`` when prior knowledge has more than 20 peaks. It now cycles through ``color_list``, so peaks after the 20th reuse earlier colors. This affects ``fitAMARES(..., ifplot=True)``, ``plotAMARES`` and ``HSVDinitializer(..., preview=True)``.
+  - ``HSVDinitializer(..., preview=True)`` no longer raises ``IndexError: index N is out of bounds for axis 1`` when HSVD components broader than ``lw_threshold`` are dropped. The preview plot looked up components by their original HSVD numbers, which no longer matched the remaining components. Only the preview was affected; the returned parameters and their names are unchanged.
+
+**Changed**
+  - Prior-knowledge values are converted to float64 instead of float32 (``safe_convert_to_numeric``, ``unitconverter``). Fits no longer start from float32-rounded initial values, which changed results noticeably for ill-conditioned fits such as the 129Xe example in ``step4_X_nuclei.ipynb``.
+
+**Removed**
+  - Dropped the optional ``hlsvdpro`` dependency (`Issue #15`_). HSVD now always uses the bundled pure-Python ``pyAMARES.libs.hlsvd``, which NumPy 2.0+ users were already getting. ``hlsvdpro`` 2.0.0 has x86_64-only wheels and fails to import with NumPy 2.0+, and choosing it at build time broke installation on ARM machines such as Apple Silicon.
+
+Thanks to `@andrewendlinger`_ for reporting `Issue #15`_ and `Issue #17`_, and for contributing this version in `PR #16`_ and `PR #19`_.
+
+.. _Issue #15: https://github.com/HawkMRS/pyAMARES/issues/15
+.. _Issue #17: https://github.com/HawkMRS/pyAMARES/issues/17
+.. _PR #16: https://github.com/HawkMRS/pyAMARES/pull/16
+.. _PR #19: https://github.com/HawkMRS/pyAMARES/pull/19
+.. _@andrewendlinger: https://github.com/andrewendlinger
+
+v0.3.34dev
+~~~~~~~~~~
+
+**Added**
+  - ``run_parallel_fitting_with_progress`` writes batch-fitting progress to a rotating log file (rotated every 10 minutes) using a new ``BATCH_INFO`` log level, logs the initial fitting parameters before each batch run, and takes a new ``loglevel`` parameter setting that file's threshold.
+
+**Changed**
+  - Replaced the stdlib-based logging with `loguru <https://github.com/Delgan/loguru>`_, which is now a required dependency. ``get_logger`` and the ``LOG_STYLE`` setting are removed, and ``pyAMARES.libs.logger`` now only configures loguru's console handler.
+  - ``pyAMARES.libs.logger.set_log_level()`` no longer accepts ``verbose``, and additionally accepts loguru's ``TRACE`` and ``SUCCESS`` levels. Console output keeps the v0.3.33 look: ``INFO`` and above, on stdout, as ``[AMARES | LEVEL] message``. ``BATCH_INFO`` records go only to the log file.
+  - The default ``logfilename`` of ``run_parallel_fitting_with_progress`` changed from ``multiprocess_log.txt`` to ``logs/parallelfitting.log``. The new ``loglevel`` parameter comes before ``objective_func``, so calls passing ``objective_func`` positionally must switch to a keyword argument.
+  - Downgraded many ``logger.info`` calls to ``logger.debug`` to reduce console verbosity, and converted old ``%``-style log format strings to f-strings.
+  - Removed the ``redirect_stdout_to_file`` context manager from ``multiprocessing.py`` in favor of ``loguru``'s file sink.
+  - Added pandas 2.0/3.0 compatibility fixes in ``PriorKnowledge.py`` (``unitconverter``, ``generateparameter``) and ``hsvd.py`` (``uniquify_dataframe``).
+  - Renamed the ``--current-env`` nbval flag to ``--nbval-current-env`` in CI and ``pytest.ini``.
+  - Raised the minimum required ``matplotlib`` version from ``3.1.3`` to ``3.6.0`` to match the ``layout="constrained"`` usage in ``visualization.py`` (introduced in v0.3.33).
+
+Thanks to `@bastigw`_ for contributing this version in `PR #14`_.
+
+.. _PR #14: https://github.com/HawkMRS/pyAMARES/pull/14
+.. _@bastigw: https://github.com/bastigw
+
+v0.3.33
+~~~~~~~
+
+**Fixed**
+  - Fixed ``FutureWarning`` messages from pandas.
+  - Set default numeric type for prior knowledge to float.
+
+**Changed**
+  - Updated logging statements to more applicable levels (e.g. INFO to DEBUG).
+  - Changed tight layout to constrained layout for figures with subplots in ``visualization.py``.
+  - Simplified OS test matrix by skipping Python 3.9, 3.11, 3.13.
+  - Disabled preview for ``HSVDinitializer`` in ``tests/step2_simple.ipynb`` to reduce CI/CD failures.
+
+Thanks to `@bastigw`_ for contributing this version in `PR #10`_.
+
+.. _PR #10: https://github.com/HawkMRS/pyAMARES/pull/10
+.. _@bastigw: https://github.com/bastigw
+
+v0.3.32
+~~~~~~~
+
+**Added**
+  - Added support for Python 3.13 and 3.14.
+  - Modernized CI/CD workflows with reusable workflows and new triggers.
+  - Created a legacy branch ``legacy2025`` and labeled it as ``v0.3.29-legacy2025`` for users who need to maintain compatibility with Python 3.6 and 3.7.
+
+**Fixed**
+  - Fixed a bug that ``.vscode`` is not ignored in the ``.gitignore`` file.
+
+**Changed**
+  - Updated minimum Python version requirement from 3.6 to 3.8 across all configuration files
+  - Updated recommended Python version from 3.8 to 3.12. 
+  - Expanded test matrix to cover Python 3.8-3.14 on Ubuntu, Windows, and macOS.
+  - Removed older Intel-based macOS (``macos-13``) from test matrix. 
+  - Changed the default python version for readthedocs from 3.8 to 3.12.
+  - Updated documentation to reflect the new minimum and recommended Python versions, and added notes for legacy users to download the ``legacy2025`` branch when needed.
+
+Thanks to `@bastigw`_ for contributing this version in `PR #9`_.
+
+.. _PR #9: https://github.com/HawkMRS/pyAMARES/pull/9
+.. _@bastigw: https://github.com/bastigw
+
 v0.3.31
 ~~~~~~~
 **Fixed**
   - Fixed a bug in the web interface where non-``.txt`` format FIDs were incorrectly identified as ``.txt`` files, causing program crashes.
   - Fixed a bug in both the web interface and command-line script where the code attempted to access non-existent ``result_sum`` and ``simple_pd`` from the fitted result object.
-  - Fixed a bug that the precision of Mhz in the web interface could only be set to 1 decimal place, which was kHz and too coarse. 
 
 v0.3.30
 ~~~~~~~
@@ -29,11 +158,15 @@ s needed
 
 v0.3.29
 ~~~~~~~
+
+
 **Added** 
   - Added a streamlit app ``script/amaresfit_gui.py`` to provide a graphical user interface for pyAMARES. 
 
 v0.3.28
 ~~~~~~~
+
+
 **Fixed**
   - Fixed a bug in CRLB calculation that caused failures when multiple fitting parameters were fixed.
   - Fixed logger print format typos across multiple files.

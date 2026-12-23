@@ -1,7 +1,6 @@
 import ast
 import glob
 import os
-import platform
 
 from setuptools import find_packages, setup
 from setuptools.command.sdist import sdist as _sdist
@@ -84,13 +83,14 @@ streamlit_requirements = [
 
 install_requires = [
     "pandas>=1.1.0",
-    "matplotlib>=3.1.3",
+    "matplotlib>=3.6.0",  # Starting from 0.3.34, pyAMARES requires matplotlib 3.6.0 or higher
     "lmfit",
     "numpy>=1.18.1",
     "scipy>=1.2.1",
     "sympy",
     "nmrglue",
     "xlrd",
+    "loguru",  # New dependency added in version 0.3.34 for improved logging
     "jinja2",
     "tqdm",
     "mat73",
@@ -99,13 +99,10 @@ install_requires = [
     "requests",
     "ipywidgets>=7.6.0,<8.0.0;python_version<'3.11'",  # For older Python versions
     "ipywidgets>=8.0.0;python_version>='3.11'",  # For newer Python versions
+    # 'hlsvdpro' is no longer a dependency (Issue #15). Its last release (2.0.0, 2020)
+    # has x86_64-only wheels (no ARM, e.g. Apple Silicon) and does not support
+    # NumPy 2.0+. pyAMARES uses its bundled hlsvd (pyAMARES/libs/hlsvd.py) instead.
 ]
-
-# Use the better-performing 'hlsvdpro' package if running on supported platforms
-# (e.g., x86_64 or amd64 architectures). Otherwise, fall back to the custom
-# 'hlsvdpropy' implementation located in pyAMARES/libs/hlsvd.py.
-if platform.machine().lower() in ["x86_64", "amd64"]:
-    install_requires.append("hlsvdpro>=2.0.0")
 
 
 setup(
@@ -123,18 +120,18 @@ setup(
     packages=find_packages(),
     classifiers=[
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.6",
-        "Programming Language :: Python :: 3.7",
         "Programming Language :: Python :: 3.8",
         "Programming Language :: Python :: 3.9",
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
         "Topic :: Scientific/Engineering",
         "License :: OSI Approved :: BSD License",
         "Operating System :: OS Independent",
     ],
-    python_requires=">=3.6",  # Minimum Python version requirement
+    python_requires=">=3.8",  # Minimum Python version requirement
     install_requires=install_requires,
     extras_require={
         "docs": doc_requirements,

@@ -87,7 +87,6 @@ def minphlpnew(h0):
 def pbfirnew(wl, wh, signal, ri, M0):
     N = np.max(signal.shape)
     wc = (wh - wl) / 2
-    # print(f"{wc=} {wh=} {wl=}")
 
     noise = np.std(np.real(signal[-20:]))
     maxs = np.max(np.abs(np.fft.fft(signal))) / np.sqrt(N)
@@ -102,7 +101,6 @@ def pbfirnew(wl, wh, signal, ri, M0):
     supold = sup  # Initialize here
 
     while ok == 1:
-        # print(f'try M={M} wc={wc} ri={ri} sup={sup}')
         fir_h = fircls1(M, wc, ri, sup)
         fir_h = minphlpnew(fir_h)
         M2 = len(fir_h)
@@ -113,7 +111,6 @@ def pbfirnew(wl, wh, signal, ri, M0):
             phas = np.pi + np.arctan(np.imag(phastemp) / np.real(phastemp))
         else:
             phas = np.arctan(np.imag(phastemp) / np.real(phastemp))
-        # print(f"{phas=}")
         fir_h = fir_h * np.exp(-1j * phas)
         # f = filter(fir_h, 1, signal[::-1])
         f = lfilter(fir_h, [1], signal[::-1])  # needs to check
@@ -187,10 +184,11 @@ def MPFIR(
         fid (1D array): The FID signal array.
         dwelltime (float): Dwell time.
         MHz: The field strength in MHz.
-        ppm_range (tuple, optional): The range of ppm values to filter. Defaults to (-20, 20).
+        ppm_range (tuple, optional): The range of absolute ppm values to keep. Defaults to (-20, 20).
         rippass (float, optional): The passband ripple of the filter. Defaults to 0.01.
         M (int, optional): The filter length. Defaults to 50.
-        carrier (float, optional): The carrier frequency offset in ppm. Defaults to 0.
+        carrier (float, optional): The ppm value at the center of the input ``fid`` (e.g. 4.65 for a
+          raw water-centered 1H FID). Use 0 for an FID already shifted by ``initialize_FID``. Defaults to 0.
         ifplot (bool, optional): If True, plots the input and filtered FID signals. Defaults to False.
         xlim (tuple, optional): The x-axis limits for the plot. Defaults to None.
 
@@ -208,13 +206,15 @@ def MPFIR(
     xmax = (max(ppm_range) - carrier) * frequency / 1e6  # in kHz
     wl = xmin * 2 * step
     wh = xmax * 2 * step
-    # print(f"{wl=} {wh=}")
     fir_h = pbfirnew(wl, wh, signal, rippass, M)
     signal = lfilter(np.flip(fir_h), 1, signal)
     signal = np.concatenate([signal[len(fir_h) - 1 :], np.zeros(len(fir_h) - 1)])
     if ifplot:
         sw = 1.0 / dwelltime  # Hz
-        ppm = np.linspace(-sw / np.abs(MHz) / 2, sw / np.abs(MHz) / 2, len(signal))
+        ppm = (
+            np.linspace(-sw / np.abs(MHz) / 2, sw / np.abs(MHz) / 2, len(signal))
+            + carrier
+        )
         plt.plot(ppm, np.abs(ng.proc_base.fft(fid)), "r-", alpha=0.6, label="input fid")
         plt.plot(ppm, np.abs(ng.proc_base.fft(signal)), alpha=0.6, label="filtered fid")
         plt.axvspan(
@@ -222,8 +222,7 @@ def MPFIR(
             ppm_range[1],
             color="gray",
             alpha=0.1,
-            label="selected region\n%i to %i ppm"
-            % (np.min(ppm_range), np.max(ppm_range)),
+            label=f"selected region\n{np.min(ppm_range)} to {np.max(ppm_range)} ppm",
         )
         plt.legend()
         plt.xlabel("ppm")
@@ -244,7 +243,9 @@ def filter_fid_by_ppm(opts, fit_ppm, ifplot=False, rippass=0.01, M=50):
     Args:
         opts (Namespace): An object containing FID signal parameters, including the FID signal, dwell time,
                           spectrometer frequency, and optionally x-axis limits for plotting.
-        fit_ppm (tuple): The ppm range to filter the FID signal by.
+        fit_ppm (tuple): The absolute ppm range to keep, on the same axis as ``opts.ppm`` and the prior
+                         knowledge. ``opts.fid`` has already been shifted by ``opts.carrier`` in ``initialize_FID``,
+                         so no further carrier correction is applied.
         ifplot (bool, optional): If True, plots the original and filtered FID signals. Defaults to False.
         rippass (float, optional): The passband ripple of the MPFIR filter. Defaults to 0.01.
         M (int, optional): The number of coefficients for the MPFIR filter. Defaults to 50.
@@ -260,7 +261,7 @@ def filter_fid_by_ppm(opts, fit_ppm, ifplot=False, rippass=0.01, M=50):
         ppm_range=fit_ppm,
         rippass=rippass,
         M=M,
-        carrier=opts.carrier,
+        carrier=0,  # opts.fid is already shifted by opts.carrier in initialize_FID
         ifplot=ifplot,
         xlim=opts.xlim,
     )
