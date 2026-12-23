@@ -134,13 +134,14 @@ __________________
 
    .. tab:: Install Web Interface Locally (New!)
 
-      If you want to install the `web interface of pyAMARES <https://pyamares.streamlit.app/>`_ locally, you can do so by running the following command:
+      The `web interface of pyAMARES <https://pyamares.streamlit.app/>`_ can also run on your own computer. It needs Python 3.10 or
+      higher, and Python 3.12 is recommended. Install it in a new environment, because the ``gui`` branch comes with its own version of ``pyAMARES``:
 
       .. code-block:: bash
 
-         conda activate env_name
-         python -m pip install git+https://github.com/HawkMRS/pyAMARES.git@dev#egg=pyAMARES  # install pyAMARES first
-         python -m pip install git+https://github.com/HawkMRS/pyAMARES.git@gui#egg=pyAMARES[streamlit]  # install web interface 
+         conda create --name pyamares-web python=3.12
+         conda activate pyamares-web
+         python -m pip install "pyAMARES[streamlit] @ git+https://github.com/HawkMRS/pyAMARES.git@gui"
 
       After installation, you can run one of these commands to launch the web interface locally:
 
