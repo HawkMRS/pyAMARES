@@ -14,9 +14,16 @@ jobs:
     name: Test installation on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest] # Drop intel macOS unless needed
         python-version: ${{ fromJson(inputs.python-versions) }}
+        exclude: # 2026-12-23, ubuntu-latest is now 26.04, which has no Python 3.8 
+          - os: ubuntu-latest
+            python-version: '3.8'
+        include: # test 3.8 on 24.04 instead
+          - os: ubuntu-24.04
+            python-version: '3.8'
 
     steps:
       - name: Checkout code
