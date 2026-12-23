@@ -1,5 +1,3 @@
-import re
-
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy
@@ -34,6 +32,8 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
         1. S Cavassila et al NMR Biomed. 2001 Jun;14(4):278-83.
         2. Purvis et al, OXSA: An open-source magnetic resonance spectroscopy analysis toolbox in MATLAB. PLoS ONE 12(9): e0185356.
     """
+    if P is not None and P.shape[1] == 0:  # All parameters are fixed
+        return False if cond else np.zeros(P.shape[0])
     D = uninterleave(D)
     Dmat = np.dot(D.conj().T, D)
     if verbose:
@@ -153,24 +153,8 @@ def evaluateCRB(outparams, opts, P=None, Jacfunc=Jac6, verbose=False):
     return opts.crlb
 
 
-def extract_strings(input_str):
-    if input_str is None:
-        return input_str
-    if not re.search("[a-zA-Z]", input_str):
-        return input_str
-    # return re.sub(r'\d+(?:\.\d+)?|\+|\-|\*|/', '', input_str)
-    # Regular expression to match floating-point numbers or integers not surrounded
-    # by letters and mathematical operators
-    pattern = r"(?<!\w)\d+\.\d+|(?<!\w)\d+(?!\w)|(?<!\w)\d+\b|\b\d+(?!\w)|[+\-*/]"
-    return re.sub(pattern, "", input_str)
-
-
-def get_matches(df, string_list):
-    indexes = []
-    for match in string_list:
-        index = df.index[df["name"] == match]
-        indexes.append(index.values[0])
-    return indexes
+class _LinkError(ValueError):
+    """An expression in the prior knowledge that the CRLBs cannot use"""
 
 
 def create_pmatrix(pkpd, verbose=False, ifplot=False):
@@ -181,40 +165,57 @@ def create_pmatrix(pkpd, verbose=False, ifplot=False):
     based on prior knowledge, calculated according to Reference: S Cavassila et al., NMR Biomed. 2001 Jun;14(4):278-83.
 
     Args:
-        pkpd (pandas.DataFrame): Prior knowledge dataframe with the ``expr`` column.
+        pkpd (pandas.DataFrame): All parameters and their values, from ``parameters_to_dataframe``.
         verbose (bool): Flag to enable verbose output for debugging.
         ifplot (bool): Flag to enable plotting of the P-matrix.
 
     Returns:
         numpy.ndarray: Transposed P-matrix representing the relationships between parameters, with
-          one row per parameter and one column per free parameter. The rows of fixed parameters are zero.
+          one row per parameter and one column per free parameter. The rows of fixed parameters, and of
+          linked parameters that are clipped to one of their bounds, are zero.
+
+    Raises:
+        ValueError: If the derivative of an expression cannot be calculated.
     """
-    # Extract parameter indices and expressions for Equation 3 in the
-    # Reference. S Cavassila et al NMR Biomed. 2001 Jun;14(4):278-83
-    pm_index = get_matches(
-        pkpd, [extract_strings(x) for x in pkpd.dropna(axis=0)["expr"]]
-    )
-    pl_index = pkpd.dropna(axis=0).index.values
+    values = dict(zip(pkpd["name"], pkpd["value"]))
+    linked = pkpd["expr"].notna()
+    free_names = pkpd.loc[pkpd["vary"].astype(bool) & ~linked, "name"].to_numpy()
+    links = pkpd[linked].set_index("name")[["expr", "min", "max"]].to_dict("index")
+    # Without this, sympy reads names such as E or I as constants
+    symbols = {name: sympy.Symbol(name, real=True) for name in values}
 
-    # Calculate partial derivatives of expressions using sympy. May simply use string
-    # operation in the future.
-    plm = [
-        sympy.diff(sympy_parser.parse_expr(expr)).evalf()
-        for expr in pkpd[pkpd.expr.notna()]["expr"]
-    ]
-    links = dict(zip(pl_index, zip(pm_index, plm)))
-    free_index = pkpd.index[pkpd["vary"]]
-
-    def derivatives(ind):
+    def derivatives(name):
         """Derivatives of one parameter with respect to each free parameter"""
-        if ind in links:  # Follow the link, the other parameter may be linked too
-            pm, partial_d = links[ind]
-            if verbose:
-                logger.debug(f"x={ind} y={pm} partial_d={partial_d}")
-            return float(partial_d) * derivatives(pm)
-        return (free_index == ind).astype(float)  # All zeros for fixed parameters
+        if name not in links:
+            return (free_names == name).astype(float)  # All zeros for fixed parameters
+        expr, lower, upper = links[name].values()
+        row = np.zeros(len(free_names))
+        try:
+            expression = sympy_parser.parse_expr(expr, local_dict=symbols)
+            point = {s: values[s.name] for s in expression.free_symbols}
+            value = float(expression.subs(point))
+            bound = min(max(value, lower), upper)
+            if not np.isclose(value, bound, rtol=1e-9, atol=1e-9):
+                logger.warning(
+                    f"{name}={expr} is {value:.6g}, but it is clipped to its bound "
+                    f"{bound:.6g}. The CRLBs treat it as fixed."
+                )
+                return row
+            for symbol in point:  # The other parameters may be linked too
+                other = derivatives(symbol.name)
+                if other.any():
+                    row += float(expression.diff(symbol).subs(point)) * other
+        except _LinkError:  # From one of the other parameters
+            raise
+        except Exception as e:
+            raise _LinkError(
+                f"Cannot calculate the derivative of {name}={expr} for the CRLBs."
+            ) from e
+        if verbose:
+            logger.debug(f"{name}={expr} derivatives={row}")
+        return row
 
-    Pmatrix = np.array([derivatives(ind) for ind in pkpd.index]).T
+    Pmatrix = np.array([derivatives(name) for name in pkpd["name"]]).T
     if ifplot:
         plt.title("Prior Knowledge Matrix")
         plt.imshow(Pmatrix, aspect="auto")
