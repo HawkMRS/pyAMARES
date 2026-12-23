@@ -135,6 +135,39 @@ def test_simulated_noise_is_complex():
     np.testing.assert_allclose(snr, 20, rtol=0.01)
 
 
+def test_crlb_without_links_between_peaks(fid):
+    """The CRLBs treated the fixed g as unknown if no parameters were linked."""
+    result = fit(init(fid), method="leastsq").result_multiplets
+    crlb = result["CRLB(%)"] / 100 * result["amplitude"]
+    # The standard error of lmfit only includes the parameters that were fitted
+    np.testing.assert_allclose(crlb, result["sd"], rtol=0.05)
+
+
+def test_pmatrix_follows_links():
+    """Links after one to a fixed or a linked parameter were assigned to the wrong one."""
+    from lmfit import Parameters
+
+    from pyAMARES.util.crlb import create_pmatrix
+
+    params = Parameters()
+    params.add("ak_fixed", value=2.0, vary=False)
+    params.add("ak_free", value=3.0)
+    params.add("ak_other", value=5.0)
+    params.add("ak_a", expr="ak_fixed/2")
+    params.add("ak_b", expr="ak_free/2")
+    params.add("ak_c", expr="ak_b*3")
+    params.add("ak_d", expr="ak_other")
+    pmatrix = create_pmatrix(pyAMARES.parameters_to_dataframe(params))
+    # Change of each parameter if one free parameter increases by 1
+    before = np.array([p.value for p in params.values()])
+    for column, name in enumerate(["ak_free", "ak_other"]):
+        changed = params.copy()
+        changed[name].value += 1
+        after = np.array([p.value for p in changed.values()])
+        np.testing.assert_allclose(pmatrix[:, column], after - before)
+    assert pmatrix.shape == (7, 2)
+
+
 # Creates a file called "marker" in the working directory if it is ever run as Python code
 PAYLOAD = "__import__('pathlib').Path('marker').touch()"
 

@@ -6,6 +6,8 @@ Unreleased
 
 **Fixed**
   - ``add_noise_FID``, and so ``simulate_fid`` with an ``snr_target``, adds noise to both the real and the imaginary part of the FID. It only added noise to the real part. The total noise is unchanged, so the SNR measured by ``fidSNR`` still matches ``snr_target``, but simulated FIDs and the results of fitting them differ from earlier versions.
+  - The CRLBs no longer treat fixed parameters, such as ``g`` with the default ``g_global=0.0``, as unknown if no parameters are linked in the prior knowledge or after ``HSVDinitializer`` without prior knowledge. These CRLBs were too large, by about 25% for the two peaks in the HSVD tutorial.
+  - ``create_pmatrix`` assigns every link to the right parameter if some parameters are linked to a fixed parameter, or to a parameter that is linked itself. The CRLBs were wrong in this case.
 
 Web interface (unreleased)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
