@@ -3,6 +3,7 @@ import contextlib
 import csv
 import io
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -124,7 +125,7 @@ def test_simulated_noise_is_complex():
     n = 200000
     pure = np.zeros(2 * n, dtype=complex)  # Its last half has no signal
     pure[:n] = np.linspace(9, 1, n) * np.exp(0.5j)
-    window = (1000, n)
+    window = (n // 2, n)
     np.random.seed(0)
     noisy = pyAMARES.add_noise_FID(pure, snr_target=20, indsignal=window)
     noise = noisy - pure
@@ -137,6 +138,11 @@ def test_simulated_noise_is_complex():
     assert abs(np.corrcoef(noise.real, noise.imag)[0, 1]) < 0.01
     snr = pyAMARES.fidSNR(noisy, indsignal=window, pts_noise=n)
     np.testing.assert_allclose(snr, 20, rtol=0.01)
+
+
+def test_fidsnr_uses_its_windows():
+    fid = np.array([100, 100, 4, 4, 50, 50, 1, -1, 1, -1], dtype=complex)
+    assert pyAMARES.fidSNR(fid, indsignal=(2, 4), pts_noise=4) == 4
 
 
 def test_crlb_without_links_between_peaks(fid):
@@ -186,9 +192,10 @@ def pmatrix_and_numerical(params):
         # After a link to a fixed or a linked parameter, links were assigned to the wrong one
         {"c": "fixed/2", "d": "a/2", "e": "d*3", "f": "b", "g": "10-e"},
         {"c": "(a + 1) / 2", "d": "a+b", "e": "a+a", "f": "2.5e-3*a", "g": "3"},
-        {"c": "a**2", "d": "1/a", "e": "a*b", "f": "sin(c)"},
+        {"c": "a**2", "d": "1/a", "e": "a*b", "f": "-c**0.5"},
         {"c": "fixed**2", "d": "1/fixed", "e": "c*a"},
         {"E": "a/2", "c": "E*3"},  # sympy reads E as a constant
+        {"Integer": "b", "c": "a/2"},  # sympy uses this name for numbers
     ],
 )
 def test_pmatrix_matches_numerical_derivatives(links):
@@ -225,8 +232,14 @@ def test_pmatrix_of_links_exactly_at_a_bound():
     params = make_params(
         a=dict(value=5.0, min=0, max=5), b=dict(expr="a", min=0, max=5)
     )
-    pmatrix = create_pmatrix(pyAMARES.parameters_to_dataframe(params))
-    np.testing.assert_array_equal(pmatrix, [[1], [1]])
+    for value, expected in (
+        (5.0, 1),
+        (np.nextafter(5.0, 6), 1),  # Only a rounding error
+        (5.001, 0),
+    ):
+        table = pyAMARES.parameters_to_dataframe(params)
+        table.loc[0, "value"] = value
+        np.testing.assert_array_equal(create_pmatrix(table), [[1], [expected]])
 
 
 def test_pmatrix_ignores_missing_values_in_other_columns():
@@ -239,12 +252,30 @@ def test_pmatrix_ignores_missing_values_in_other_columns():
     np.testing.assert_allclose(create_pmatrix(table), [[1], [0.5], [3]])
 
 
-def test_pmatrix_names_the_link_it_cannot_use():
+@pytest.mark.parametrize(
+    "expr", ["sinc(a)", "a if flag else 3*a", "a if a > 1 else 1", "a % 2", "pi*a"]
+)
+def test_pmatrix_names_the_link_it_cannot_use(expr):
+    """sympy and lmfit disagree about some of these, so the CRLBs would be wrong."""
     from pyAMARES.util.crlb import create_pmatrix
 
-    params = make_params(a=dict(value=2.0), b=dict(expr="a if a > 1 else 1"))
-    with pytest.raises(ValueError, match="b=a if a > 1 else 1"):
+    params = make_params(
+        a=dict(value=2.5), flag=dict(value=0, vary=False), b=dict(expr=expr)
+    )
+    with pytest.raises(ValueError, match=re.escape(f"b={expr}.")):
         create_pmatrix(pyAMARES.parameters_to_dataframe(params))
+
+
+def test_crlb_of_a_link():
+    """Two amplitudes, a and a/2, that are each measured with a noise SD of 1"""
+    from pyAMARES.util.crlb import calculateCRB, create_pmatrix
+
+    params = make_params(a=dict(value=2.0), b=dict(expr="a/2"))
+    pmatrix = create_pmatrix(pyAMARES.parameters_to_dataframe(params))
+    jacobian = np.zeros((4, 2))
+    jacobian[::2] = np.eye(2)
+    sd = 1 / np.sqrt(1 + 0.5**2)
+    np.testing.assert_allclose(calculateCRB(jacobian, 1.0, pmatrix), [sd, sd / 2])
 
 
 def test_crlb_with_all_parameters_fixed(fid):
@@ -254,6 +285,9 @@ def test_crlb_with_all_parameters_fixed(fid):
         param.vary = False
     result = fit(fid_parameters, params=params, method="leastsq")
     np.testing.assert_array_equal(result.crlb, np.zeros(10))
+    from pyAMARES.util.crlb import calculateCRB
+
+    assert not calculateCRB(np.eye(4, 2), 1.0, np.empty((2, 0)), cond=True)
 
 
 # Creates a file called "marker" in the working directory if it is ever run as Python code

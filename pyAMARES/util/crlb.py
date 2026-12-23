@@ -1,3 +1,5 @@
+import ast
+
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy
@@ -157,6 +159,24 @@ class _LinkError(ValueError):
     """An expression in the prior knowledge that the CRLBs cannot use"""
 
 
+def _parse_link(expr, names):
+    """
+    Parse the arithmetic expression of a linked parameter with sympy
+
+    Functions and conditions are not allowed, because sympy and lmfit can interpret
+    them differently, e.g. ``sinc(x)``.
+    """
+    allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Name, ast.Load, ast.Constant)
+    allowed += (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.UAdd, ast.USub)
+    nodes = list(ast.walk(ast.parse(expr.strip(), mode="eval")))
+    used = {node.id for node in nodes if isinstance(node, ast.Name)}
+    if not all(isinstance(node, allowed) for node in nodes) or not used <= names:
+        raise ValueError(f"{expr!r} is not arithmetic with numbers and parameters")
+    # Without these symbols, sympy reads names such as E or I as constants
+    symbols = {name: sympy.Symbol(name, real=True) for name in used}
+    return sympy_parser.parse_expr(expr, local_dict=symbols)
+
+
 def create_pmatrix(pkpd, verbose=False, ifplot=False):
     """
     Creates a prior knowledge matrix (P-matrix) from a prior knowledge dataframe.
@@ -175,14 +195,12 @@ def create_pmatrix(pkpd, verbose=False, ifplot=False):
           linked parameters that are clipped to one of their bounds, are zero.
 
     Raises:
-        ValueError: If the derivative of an expression cannot be calculated.
+        ValueError: If an expression is not arithmetic with numbers and parameters, e.g. ``(ak_A + ak_B) / 2``.
     """
     values = dict(zip(pkpd["name"], pkpd["value"]))
     linked = pkpd["expr"].notna()
     free_names = pkpd.loc[pkpd["vary"].astype(bool) & ~linked, "name"].to_numpy()
     links = pkpd[linked].set_index("name")[["expr", "min", "max"]].to_dict("index")
-    # Without this, sympy reads names such as E or I as constants
-    symbols = {name: sympy.Symbol(name, real=True) for name in values}
 
     def derivatives(name):
         """Derivatives of one parameter with respect to each free parameter"""
@@ -191,7 +209,7 @@ def create_pmatrix(pkpd, verbose=False, ifplot=False):
         expr, lower, upper = links[name].values()
         row = np.zeros(len(free_names))
         try:
-            expression = sympy_parser.parse_expr(expr, local_dict=symbols)
+            expression = _parse_link(expr, set(values))
             point = {s: values[s.name] for s in expression.free_symbols}
             value = float(expression.subs(point))
             bound = min(max(value, lower), upper)
@@ -209,7 +227,8 @@ def create_pmatrix(pkpd, verbose=False, ifplot=False):
             raise
         except Exception as e:
             raise _LinkError(
-                f"Cannot calculate the derivative of {name}={expr} for the CRLBs."
+                f"Cannot calculate the CRLBs with the link {name}={expr}. Links can only "
+                "contain numbers, parameter names, + - * / ** and parentheses."
             ) from e
         if verbose:
             logger.debug(f"{name}={expr} derivatives={row}")
