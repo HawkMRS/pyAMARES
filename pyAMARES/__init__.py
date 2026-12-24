@@ -1,5 +1,5 @@
 __author__ = "Jia Xu, MR Research Facility, University of Iowa"
-__version__ = "0.3.41dev"
+__version__ = "0.3.41"
 
 # print(f"Author: {__author__)}"
 

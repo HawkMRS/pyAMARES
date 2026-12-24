@@ -1,8 +1,8 @@
 Latest Changes
 --------------
 
-v0.3.41dev
-~~~~~~~~~~
+v0.3.41
+~~~~~~~
 
 **Changed**
   - Explained ``delta_phase`` of ``initialize_FID`` in its docstring, in ``simple_tutorial.ipynb`` and in the help of ``amaresFit``. Some GE 7T scanners may need it, because the phase of their FIDs is arbitrary and can change from scan to scan. A commented-out cell in the tutorial estimates and corrects the phase. The function itself has not changed.
@@ -24,8 +24,8 @@ v0.3.41dev
   - The residual in the top panel of ``plotAMARES`` is correct with ``plotParameters.ifphase = True``. The original and the fitted spectrum were phased separately, so noise could give them different phases, and the plot showed a large residual even for a good fit. Both now use the phase of the fitted FID. Only the figure was affected.
   - ``calculateCRB`` and ``evaluateCRB`` no longer raise an ``AttributeError`` with ``verbose=True`` and without a prior knowledge matrix ``P``.
 
-v0.3.40dev
-~~~~~~~~~~
+v0.3.40
+~~~~~~~
 
 **Compatibility with earlier versions**
   - Batch fits with ``run_parallel_fitting_with_progress`` stop by the same rules as before (``fit_kws="legacy"``, the default), so existing scripts give nearly the same results in about the same time. ``fit_kws=None`` uses the new rules of ``fitAMARES``. The fits then converge better, but a batch of 366 noisy 31P muscle spectra took about 3 times as long.
@@ -43,7 +43,7 @@ v0.3.40dev
   - The ``lw_threshold`` of ``HSVDinitializer`` is a linewidth in Hz, as documented. It was compared with the damping factor, which is pi times the linewidth. The default changed from 500 to 160, which is practically the same cutoff as before (159 Hz). Divide your own values by pi to get the same components as before.
   - The default tolerance of ``fitAMARES`` (``xtol`` and ``ftol``) is always 1e-8. Batch fits are not affected. It was 1e-6 * sqrt(largest magnitude of the FID), as in OXSA, so the same data in other units gave different results, e.g. up to 2% for the 31P example multiplied by 1e7. Fitted values can change slightly, and ``leastsq`` needs up to about twice as many function evaluations. The absolute ``gtol`` of ``least_squares`` is turned off, because it stopped the fits of FIDs with small values too early.
   - The default ``max_nfev`` of ``fitAMARES`` is 200 * (number of free parameters + 1), but at least 1000. It was always 1000, which is only about 26 iterations for the 37 free parameters of the 31P example. Fits that do not converge take longer. Batch fits are not affected.
-  - The worker processes of ``run_parallel_fitting_with_progress`` only print warnings and errors. Since v0.3.34dev, they printed up to five ``INFO`` messages for each FID. If you choose a level with ``pyAMARES.libs.logger.set_log_level``, the workers now use it on all systems. The tutorials show how to do this.
+  - The worker processes of ``run_parallel_fitting_with_progress`` only print warnings and errors. Since v0.3.34, they printed up to five ``INFO`` messages for each FID. If you choose a level with ``pyAMARES.libs.logger.set_log_level``, the workers now use it on all systems. The tutorials show how to do this.
   - If lmfit gives no standard errors, one message says that the CRLBs are used instead. It was one message for each ``sd`` column, e.g. ``a_sd is all None, use crlb instead!``.
   - ``run_parallel_fitting_with_progress`` raises a ``ValueError`` if the FIDs do not have as many points as the FID of the shared object. Every fit failed in this case, but the log said that the fitting was completed.
   - ``amaresFit`` without ``-o`` saves the results to the current directory with the name of the FID file, e.g. ``fid_amares.csv``. It crashed after the fit.
@@ -68,8 +68,8 @@ Web interface
 **Fixed**
   - Warnings about a fit are shown with its results, e.g. if it stopped before it converged. They were only written to the log of the server.
 
-v0.3.39dev
-~~~~~~~~~~
+v0.3.39
+~~~~~~~
 
 **Fixed**
   - ``add_noise_FID``, and so ``simulate_fid`` with an ``snr_target``, adds noise to both the real and the imaginary part of the FID. It only added noise to the real part. The total noise is unchanged, so the SNR measured by ``fidSNR`` still matches ``snr_target``, but simulated FIDs and the results of fitting them differ from earlier versions.
@@ -107,11 +107,11 @@ Web interface
   - The frequency drift is disabled without "Enable perturbation". It was silently ignored before.
   - ``tests/test_gui.py`` runs the real app with Streamlit's ``AppTest`` instead of mocking Streamlit.
 
-v0.3.38dev
-~~~~~~~~~~
+v0.3.38
+~~~~~~~
 
 **Security**
-  - Prior knowledge files can no longer run Python code (`Issue #20`_). Cells in the bounds and initial value rows were passed to ``eval()``, so a crafted CSV or Excel file could run any command when it was loaded by ``initialize_FID`` or ``amaresFit``. These cells now accept only numbers, ``+ - * /`` and parentheses, plus peak names and ``Hz``/``ppm`` units in the initial values. Versions up to and including v0.3.37dev are affected; do not load prior knowledge files from untrusted sources with them.
+  - Prior knowledge files can no longer run Python code (`Issue #20`_). Cells in the bounds and initial value rows were passed to ``eval()``, so a crafted CSV or Excel file could run any command when it was loaded by ``initialize_FID`` or ``amaresFit``. These cells now accept only numbers, ``+ - * /`` and parentheses, plus peak names and ``Hz``/``ppm`` units in the initial values. Versions up to and including v0.3.37 are affected; do not load prior knowledge files from untrusted sources with them.
 
 **Changed**
   - Bounds that are not numeric raise a ``ValueError`` that shows the cell. This includes ``(0, np.inf)``, which used to work by accident; write ``(0,`` for a bound without an upper limit.
@@ -121,8 +121,8 @@ Thanks to `@r3vpwnx`_ (Dilanka Kaushal Hewage) for reporting `Issue #20`_ and su
 .. _Issue #20: https://github.com/HawkMRS/pyAMARES/issues/20
 .. _@r3vpwnx: https://github.com/r3vpwnx
 
-v0.3.37dev
-~~~~~~~~~~
+v0.3.37
+~~~~~~~
 
 **Fixed**
   - ``initialize_FID`` no longer raises ``ValueError: operands could not be broadcast together`` for some FID lengths, e.g. ``truncate_initial_points=8`` on a 250-point FID at ``sw=1250`` Hz. The time axis was built with ``np.arange(0, dwelltime * n, dwelltime)``, which returns ``n + 1`` points for some ``n`` due to floating-point rounding (287 of the lengths 1-4096 at 1250 Hz). It is now ``np.arange(n) * dwelltime``, with exactly ``n`` points and the same values. ``simulate_fid`` had the same bug and returned ``fid_len + 1`` points. The truncation debug message no longer swaps the old and new dead time.
@@ -136,8 +136,8 @@ v0.3.37dev
   - ``filter_param_by_ppm`` warns once per removed multiplet anchor and lists the freed parameters with their bounds. Its docstring documents the 100 Hz default ``delta`` (0.78 ppm at 127.7 MHz; use ``delta=0`` for a strict ppm range) and that lines tied to a removed anchor become free.
   - The ``fit_range`` docstrings in ``fitAMARES`` and ``fitAMARES_kernel`` say that it is in ppm and that the CRLBs and SNR noise still use the whole FID.
 
-v0.3.36dev
-~~~~~~~~~~
+v0.3.36
+~~~~~~~
 
 **Added**
   - ``simulate_fid`` takes a ``carrier`` argument (ppm, default 0). If it is not 0, the simulated FID is shifted into the scanner frame, centered at ``carrier`` ppm, so it can be fitted with ``initialize_FID`` using the same ``carrier``. Before this, a simulated FID was always in the absolute frame and had to be fitted with ``carrier=0``, so passing the real-data value (e.g. 4.65 ppm for water-centered 1H) to ``initialize_FID`` shifted it twice and the fit failed.
@@ -148,14 +148,14 @@ v0.3.36dev
 **Changed**
   - Clarified the meaning of ``carrier`` in the ``initialize_FID``, ``simulate_fid`` and ``MPFIR`` docstrings and in the ``amaresFit --carrier`` help. ``carrier`` is the ppm value at the center of the acquired (scanner-frame) spectrum. ``initialize_FID`` shifts the FID to absolute ppm, and everything downstream (fitting, ``fit_range``, ``filter_fid_by_ppm``, ``filter_param_by_ppm``, HSVD) works in absolute ppm.
 
-v0.3.35dev
-~~~~~~~~~~
+v0.3.35
+~~~~~~~
 
 **Added**
   - New ``plotParameters.ifphase_components`` option (default ``False``) to show the fitted components in the bottom panel of ``plotAMARES`` in absorptive lineshape. The fitted phases are set to zero and the dead-time phase is removed for display only, and the fitted parameters are not changed. It is also available as ``--ifphase_components`` in ``amaresFit``. See the Fitting Result section of the "Getting Started - A Simple Example" page.
 
 **Fixed**
-  - ``generateparameter`` treats a NaN ``expr`` as ``None``, which pandas 3 can produce for empty expression cells (`Issue #17`_). The pandas 2.2+/3.0 ``LossySetitemError`` reported there was already fixed in v0.3.34dev.
+  - ``generateparameter`` treats a NaN ``expr`` as ``None``, which pandas 3 can produce for empty expression cells (`Issue #17`_). The pandas 2.2+/3.0 ``LossySetitemError`` reported there was already fixed in v0.3.34.
   - ``preview_HSVD`` no longer raises ``IndexError: list index out of range`` when prior knowledge has more than 20 peaks. It now cycles through ``color_list``, so peaks after the 20th reuse earlier colors. This affects ``fitAMARES(..., ifplot=True)``, ``plotAMARES`` and ``HSVDinitializer(..., preview=True)``.
   - ``HSVDinitializer(..., preview=True)`` no longer raises ``IndexError: index N is out of bounds for axis 1`` when HSVD components broader than ``lw_threshold`` are dropped. The preview plot looked up components by their original HSVD numbers, which no longer matched the remaining components. Only the preview was affected; the returned parameters and their names are unchanged.
 
@@ -173,8 +173,8 @@ Thanks to `@andrewendlinger`_ for reporting `Issue #15`_ and `Issue #17`_, and f
 .. _PR #19: https://github.com/HawkMRS/pyAMARES/pull/19
 .. _@andrewendlinger: https://github.com/andrewendlinger
 
-v0.3.34dev
-~~~~~~~~~~
+v0.3.34
+~~~~~~~
 
 **Added**
   - ``run_parallel_fitting_with_progress`` writes batch-fitting progress to a rotating log file (rotated every 10 minutes) using a new ``BATCH_INFO`` log level, logs the initial fitting parameters before each batch run, and takes a new ``loglevel`` parameter setting that file's threshold.
