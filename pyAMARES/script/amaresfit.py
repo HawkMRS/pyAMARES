@@ -130,7 +130,8 @@ def main():
         type=float,
         default=0.0,
         metavar="phase in degrees",
-        help="Additional phase shift in degrees to be applied to the prior knowledge",
+        help="Additional phase shift in degrees, added to the starting phases in the prior knowledge. Some GE 7T scanners "
+        "may need it, because the phase of their FIDs is arbitrary",
     )
     parser.add_argument(
         "--use_hsvd",

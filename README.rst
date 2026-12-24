@@ -121,7 +121,7 @@ Run pyAMARES in a Jupyter Notebook
    out2.result_sum.to_csv('simple_example.csv') # Save table to CSV spreadsheet
    out2.plotParameters.lb = 2.0 # Line Broadening factor for visualization
    out2.plotParameters.ifphase = True # Phase the spectrum for visualization
-   pyAMARES.plotAMARES(fid_parameters=out1, filename='simple_example.svg') # Save plot to SVG 
+   pyAMARES.plotAMARES(fid_parameters=out2, filename='simple_example.svg') # Save plot to SVG 
 
 Fitting Result for Example 31P MRS data
 ------------------------------------------

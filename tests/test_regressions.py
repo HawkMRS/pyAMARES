@@ -1,6 +1,8 @@
 # tests/test_regressions.py
+import concurrent.futures
 import contextlib
 import csv
+import functools
 import io
 import multiprocessing
 import os
@@ -9,6 +11,7 @@ import subprocess
 import sys
 
 import lmfit
+import matplotlib.figure
 import numpy as np
 import pandas as pd
 import pytest
@@ -17,6 +20,7 @@ from loguru import logger
 import pyAMARES
 from pyAMARES.kernel.fid import multieq6, simulate_fid, uninterleave
 from pyAMARES.kernel.PriorKnowledge import evaluate_expression_with_units
+from pyAMARES.util.visualization import plot_fit
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PK = os.path.join(CURRENT_DIR, "singlet.csv")
@@ -702,6 +706,354 @@ def test_normalize_fid_keeps_the_phase(fid):
     normalized = init(fid * 1j, normalize_fid=True).fid
     assert np.max(np.abs(normalized)) == pytest.approx(1)
     np.testing.assert_allclose(normalized, fid * 1j / np.max(np.abs(fid)))
+
+
+@pytest.mark.parametrize("fitted_before", [False, True])
+def test_simple_df_after_hsvd(fid, fitted_before):
+    """simple_df was None, or from an earlier fit with prior knowledge"""
+    opts = init(fid)
+    params = quiet(pyAMARES.HSVDinitializer, opts, num_of_component=2)
+    if fitted_before:
+        named = lmfit.Parameters()  # The same peak with a name instead of a number
+        for name, p in opts.initialParams.items():
+            named.add(name.split("_")[0] + "_PCr", p.value, min=p.min, max=p.max)
+        opts = fit(opts, named)
+        assert opts.metabolites == ["PCr"]
+    result = fit(opts, params)
+    table = result.simple_df.data
+    assert list(table.index) == list(result.result_multiplets.index)
+    pd.testing.assert_frame_equal(table, result.result_multiplets[table.columns])
+    assert not hasattr(result, "result_sum") and not hasattr(result, "metabolites")
+
+
+def test_phasing_does_not_change_the_residual():
+    """The original and the fitted spectrum were phased separately, which made a false residual"""
+    fid = pyAMARES.readmrs(FID_31P)
+    opts = quiet(
+        pyAMARES.initialize_FID, fid, PK_31P, MHz=120, sw=10000, deadtime=300e-6
+    )
+    model = uninterleave(multieq6(opts.initialParams, opts.timeaxis))
+    lines = {}
+    for ifphase in (False, True):
+        opts.plotParameters.ifphase = ifphase
+        ax = matplotlib.figure.Figure().subplots()
+        plot_fit(ax, fid, model, opts.ppm, plotParameters=opts.plotParameters)
+        fitted, original, residual = (line.get_ydata() for line in ax.lines)
+        np.testing.assert_allclose(residual, original - fitted, atol=1e-9)
+        ax = matplotlib.figure.Figure().subplots()
+        plot_fit(
+            ax, fid, model, opts.ppm, mode="abs", plotParameters=opts.plotParameters
+        )
+        lines[ifphase] = ax.lines[2].get_ydata()
+    np.testing.assert_allclose(lines[True], lines[False], rtol=1e-6, atol=1e-6)
+
+
+def test_verbose_crlb_without_prior_knowledge():
+    """verbose=True raised an AttributeError without a prior knowledge matrix"""
+    jacobian = np.random.default_rng(0).normal(size=(20, 3))
+    expected = pyAMARES.util.crlb.calculateCRB(jacobian, 1.0)
+    verbose = pyAMARES.util.crlb.calculateCRB(jacobian, 1.0, verbose=True)
+    np.testing.assert_array_equal(verbose, expected)
+
+
+TWO_PEAKS = """Index,A,B
+Initial Values,,
+amplitude,1,{amplitude}
+chemicalshift,0,-2.5
+linewidth,20,20
+phase,0,{phase}
+g,{g},{g}
+Bounds,,
+amplitude,"(0,","(0,"
+chemicalshift,"(-0.2,0.2)","(-2.7,-2.3)"
+linewidth,"(1,80)","(1,80)"
+phase,"(-180,180)","(-180,180)"
+g,"({g},{g})","({g},{g})"
+"""
+
+
+def two_peaks(tmp_path, fid=None, amplitude=0.5, phase=0, g=0, **kwargs):
+    """31P at 3 T, two peaks with the amplitudes 1 and 0.5, and a phase of 0"""
+    path = tmp_path / "two_peaks.csv"
+    path.write_text(TWO_PEAKS.format(amplitude=amplitude, phase=phase, g=g))
+    settings = dict(MHz=51.7, sw=5000, deadtime=3e-4)
+    kwargs = dict(priorknowledgefile=str(path), g_global=False, **settings, **kwargs)
+    if fid is None:
+        params = quiet(pyAMARES.initialize_FID, fid=None, **kwargs).initialParams
+        fid = simulate_fid(params, fid_len=1024, snr_target=None, **settings)
+    opts = quiet(pyAMARES.initialize_FID, fid=fid, **kwargs)
+    # Do not start at the true values. Without any residual, the CRLBs cannot be calculated
+    opts.initialParams["dk_A"].value *= 1.2
+    opts.initialParams["ak_A"].value *= 0.9
+    return opts
+
+
+def water_and_noise(opts, amplitude, sd, seed=0):
+    """Another line at 20 ppm, outside the fitted range, and noise"""
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(size=(2, len(opts.fid)), scale=sd)
+    exponent = 2j * np.pi * 20 * opts.MHz - np.pi * 10
+    water = amplitude * np.exp(exponent * opts.timeaxis)
+    return opts.fid + water + noise[0] + 1j * noise[1]
+
+
+@pytest.mark.parametrize("phase", [0, "A"])  # Free, or linked to the first peak
+@pytest.mark.parametrize("g", [0, 0.5])
+@pytest.mark.parametrize("ppm_range", [(10, -10), (5, -5)])
+def test_filter_fid_by_ppm_keeps_the_peaks(tmp_path, phase, g, ppm_range):
+    """The filter changed the amplitudes by up to 100% and the phases by up to 130 degrees"""
+    opts = pyAMARES.filter_fid_by_ppm(two_peaks(tmp_path, phase=phase, g=g), ppm_range)
+    result = fit(opts)
+    table = result.result_multiplets
+    np.testing.assert_allclose(table["amplitude"], [1, 0.5], rtol=1e-3)
+    np.testing.assert_allclose(table["phase(deg)"], 0, atol=0.1)
+    np.testing.assert_allclose(result.fitted_fid, opts.fid, atol=1e-3)
+
+
+def test_filter_twice(tmp_path):
+    opts = pyAMARES.filter_fid_by_ppm(two_peaks(tmp_path, phase="A"), (10, -10))
+    opts = pyAMARES.filter_fid_by_ppm(opts, (6, -8))
+    result = fit(opts)
+    amplitudes = result.result_multiplets["amplitude"]
+    np.testing.assert_allclose(amplitudes, [1, 0.5], rtol=1e-3)
+    assert -8.2 < opts.ppm[result.fitted_points[0]] < -7.8
+    assert 5.8 < opts.ppm[result.fitted_points[1] - 1] < 6.2
+
+
+def test_hsvd_of_a_filtered_fid(tmp_path):
+    """The components are those of the filtered FID, but the fit applies the filter to them"""
+    opts = pyAMARES.filter_fid_by_ppm(two_peaks(tmp_path), (10, -10))
+    params = quiet(pyAMARES.HSVDinitializer, opts, num_of_component=2)
+    peaks = sorted(name[3:] for name in params if name.startswith("ak"))
+    components = [params[f"ak_{p}"] * np.exp(1j * params[f"phi_{p}"]) for p in peaks]
+    components = sorted(components, key=np.abs)
+    np.testing.assert_allclose(components, [0.5, 1], atol=0.02)
+
+
+def test_filter_needs_a_matching_objective(tmp_path):
+    opts = pyAMARES.filter_fid_by_ppm(two_peaks(tmp_path), (10, -10))
+    with pytest.raises(TypeError, match="fir_filters"):
+        fit(opts, objective_func=lambda params, x, fid: multieq6(params, x, fid))
+    # The FID is not filtered any more
+    opts.fid = two_peaks(tmp_path).fid
+    with captured_warnings() as messages:
+        result = fit(opts)
+    assert any("without the filter" in message for message in messages)
+    assert result.fitted_points is None
+    amplitudes = result.result_multiplets["amplitude"]
+    np.testing.assert_allclose(amplitudes, [1, 0.5], rtol=1e-6)
+
+
+@pytest.mark.parametrize("noise_var", ["OXSA", "jMRUI"])
+@pytest.mark.parametrize("method", ["fit_range", "filter", "partial"])
+def test_crlb_of_a_part_of_the_spectrum(tmp_path, method, noise_var):
+    """The signal outside the range was counted as noise, or the noise removed by the filter was missing"""
+    clean = two_peaks(tmp_path)
+    fids = [water_and_noise(clean, amplitude, 0.02) for amplitude in (0, 10)]
+
+    def crlbs(fid, noise_var):
+        opts = two_peaks(tmp_path, fid, noise_var=noise_var)
+        kwargs = {}
+        if method == "filter":
+            opts = pyAMARES.filter_fid_by_ppm(opts, (10, -10))
+        elif method == "fit_range":
+            kwargs = dict(fit_range=(10, -10))
+        else:  # The only way to use a range in a batch
+            first, last = pyAMARES.util.get_ppm_limit(opts.ppm, (10, -10))
+            objective = functools.partial(
+                pyAMARES.objective_range, fit_range=(first, last + 1)
+            )
+            kwargs = dict(objective_func=objective)
+        table = fit(opts, **kwargs).result_multiplets
+        return table["CRLB(%)"], 100 * table["sd"] / table["amplitude"]
+
+    expected, _ = crlbs(fids[0], 0.02**2)  # From the true noise
+    for fid in fids:
+        crlb, sd = crlbs(fid, noise_var)
+        if noise_var == "OXSA":
+            np.testing.assert_allclose(crlb, sd, rtol=0.02)
+        if method == "filter" or fid is fids[0]:
+            np.testing.assert_allclose(crlb, expected, rtol=0.2)
+        else:  # The tail of the other line inside the range remains. It was about 60% with the whole FID
+            assert (crlb < 15).all()
+
+
+def test_unlimited_crlb_is_unchanged(fid):
+    """Without a range, the noise is still the SD of the real part of the residual, as in OXSA"""
+    result = fit(init(fid))
+    assert result.fitted_points is None
+    residual = result.fitted_fid - result.fid
+    assert result.variance == pytest.approx(np.var(residual.real), rel=1e-9)
+
+
+@pytest.mark.parametrize("npts", [256, 255])
+def test_frequency_axis(npts):
+    """The axis was up to one point off, because it ended at sw / 2"""
+    opts = init(np.ones(npts, dtype=complex))
+    assert opts.ppm[npts // 2] == 0
+    for point in (0, npts // 2, npts // 2 + 7, npts - 1):
+        tone = np.exp(2j * np.pi * opts.Hz[point] * opts.timeaxis)
+        spectrum = np.abs(np.fft.fftshift(np.fft.fft(tone)))
+        assert spectrum.argmax() == point
+        assert spectrum[point] == pytest.approx(npts)
+
+
+def test_fit_range_uses_both_ends(fid):
+    opts = init(fid)
+    first, last = 100, 140
+    result = fit(opts, fit_range=(opts.ppm[last], opts.ppm[first]))
+    assert result.fitted_points == (first, last + 1)
+    assert len(result.out_obj.residual) == 2 * (last + 1 - first)
+
+
+def test_batch_with_filter(tmp_path):
+    clean = two_peaks(tmp_path, phase="A")
+    fids = np.array([water_and_noise(clean, 10, 0.02, seed) for seed in range(3)])
+    shared = pyAMARES.filter_fid_by_ppm(two_peaks(tmp_path, fids[0]), (10, -10))
+    run = functools.partial(
+        quiet,
+        pyAMARES.util.run_parallel_fitting_with_progress,
+        FIDobj_shared=shared,
+        initial_params=clean.initialParams,
+        num_workers=2,
+        notebook=False,
+        logfilename=str(tmp_path / "batch.log"),
+    )
+    with captured_warnings() as messages:
+        tables = run(fids, preprocess=True)
+    assert not any("WARNING" in m for m in messages)  # "There is no styled_df!"
+    for table in tables:
+        np.testing.assert_allclose(table["amplitude"], [1, 0.5], rtol=0.05)
+        assert (table["CRLB(%)"] < 5).all()
+    single = fit(shared, clean.initialParams, method="leastsq", fit_kws="legacy")
+    np.testing.assert_allclose(
+        tables[0]["amplitude"], single.result_multiplets["amplitude"], rtol=1e-6
+    )
+    # As they are: nothing is known about their filter
+    with captured_warnings() as messages:
+        tables = run(np.array([clean.fid]), preprocess=False)
+    assert any("filter_fid_by_ppm" in message for message in messages)
+    np.testing.assert_allclose(tables[0]["amplitude"], [1, 0.5], rtol=1e-3)
+
+
+@pytest.mark.parametrize("fit_kws", ["legacy", None, "dict"])
+def test_batch_advice_for_unfinished_fits(tmp_path, fit_kws, monkeypatch):
+    """It suggested fit_kws=None even if this was used"""
+    import pyAMARES.util.multiprocessing as batch
+
+    table = pd.DataFrame()
+    table.attrs["aborted"] = True
+
+    class Executor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, *args, **kwargs):
+            future = concurrent.futures.Future()
+            future.set_result(table)
+            return future
+
+    monkeypatch.setattr(batch, "ProcessPoolExecutor", Executor)
+    opts = two_peaks(tmp_path)
+    with captured_warnings() as messages:
+        quiet(
+            batch.run_parallel_fitting_with_progress,
+            np.array([opts.fid]),
+            opts,
+            opts.initialParams,
+            notebook=False,
+            logfilename=str(tmp_path / "batch.log"),
+            fit_kws={"max_nfev": 5} if fit_kws == "dict" else fit_kws,
+        )
+    (advice,) = [m for m in messages if "1 of 1 fits stopped" in m]
+    assert "max_nfev" in advice
+    assert ("fit_kws=None" in advice) == (fit_kws == "legacy")
+
+
+@pytest.mark.parametrize("link", ["0.5*A", "A*0.5", "A/2", "(A)/2"])
+def test_link_that_starts_with_a_number(tmp_path, link):
+    """0.5*A raised a SyntaxError without any text"""
+    result = fit(two_peaks(tmp_path, two_peaks(tmp_path).fid, amplitude=link))
+    np.testing.assert_allclose(
+        result.result_multiplets["amplitude"], [1, 0.5], rtol=1e-6
+    )
+    assert "ak_A" in result.fittedParams["ak_B"].expr
+
+
+def test_value_with_a_unit_is_explained(tmp_path):
+    with pytest.raises(ValueError, match="'0.5ppm', the amplitude of B"):
+        two_peaks(tmp_path, amplitude="0.5ppm")
+
+
+def doublet(tmp_path, ratio):
+    path = tmp_path / "doublet.csv"
+    text = TWO_PEAKS.format(amplitude=ratio, phase="A", g=0).replace("-2.5", "-0.3")
+    text = text.replace('"(-2.7,-2.3)"', '"(-0.4,-0.2)"').replace(
+        "(-0.2,0.2)", "(-0.1,0.1)"
+    )
+    path.write_text(text.replace("Index,A,B", "Index,A,A2"))
+    settings = dict(MHz=51.7, sw=5000, deadtime=3e-4)
+    kwargs = dict(priorknowledgefile=str(path), **settings)
+    params = quiet(pyAMARES.initialize_FID, fid=None, **kwargs).initialParams
+    np.random.seed(0)
+    fid = simulate_fid(params, fid_len=1024, snr_target=20, **settings)
+    return fit(quiet(pyAMARES.initialize_FID, fid=fid, **kwargs))
+
+
+def test_crlb_of_a_multiplet(tmp_path):
+    """It was the CRLB of the first line"""
+    linked = doublet(tmp_path, "A*0.5")
+    lines = linked.result_multiplets["CRLB(%)"]
+    np.testing.assert_allclose(linked.result_sum.loc["A", "CRLB(%)"], lines, rtol=1e-6)
+
+    free = doublet(tmp_path, 0.5)
+    params = list(free.fittedParams.values())
+    names = [p.name for p in params if p.vary]
+    # From the Fisher matrix. Both lines have the same phase
+    jacobian = uninterleave(pyAMARES.kernel.Jac6(free.fittedParams, free.timeaxis))
+    columns = {p.name: jacobian[:, i].copy() for i, p in enumerate(params)}
+    columns["phi_A"] += columns["phi_A2"]
+    jacobian = np.array([columns[name] for name in names]).T
+    fisher = np.real(jacobian.conj().T @ jacobian) / free.variance
+    weights = np.array([name.startswith("ak") for name in names], dtype=float)
+    expected = np.sqrt(weights @ np.linalg.inv(fisher) @ weights)
+    table = free.result_sum.loc["A"]
+    assert table["CRLB(%)"] == pytest.approx(100 * expected / table["amplitude"], 1e-4)
+    assert table["CRLB(%)"] < 0.7 * free.result_multiplets["CRLB(%)"].min()
+
+
+def test_delta_phase(tmp_path):
+    """Some GE 7T scanners have an arbitrary phase"""
+    settings = dict(MHz=120, sw=10000, deadtime=300e-6)
+    fid = pyAMARES.readmrs(FID_31P)
+    tables = []
+    for angle in (0, 170):
+        rotated = fid * np.exp(1j * np.deg2rad(angle))
+        opts = quiet(
+            pyAMARES.initialize_FID, rotated, PK_31P, delta_phase=angle, **settings
+        )
+        for name, p in opts.initialParams.items():
+            if name.startswith("phi"):
+                assert p.value == pytest.approx(np.deg2rad(angle))
+                assert p.max == pytest.approx(np.pi)  # The limits do not change
+        tables.append(fit(opts, method="leastsq").result_multiplets)
+    np.testing.assert_allclose(
+        tables[0]["amplitude"], tables[1]["amplitude"], rtol=1e-3, atol=1e-3
+    )
+    # Values outside the limits are set to the limit, and fixed phases are not shifted
+    path = tmp_path / "limits.csv"
+    text = TWO_PEAKS.format(amplitude=0.5, phase=0, g=0)
+    path.write_text(text.replace('"(-180,180)","(-180,180)"', '"(-20,20)","(0,0)"'))
+    params = quiet(pyAMARES.initialize_FID, None, str(path), delta_phase=90)
+    params = params.initialParams
+    assert params["phi_A"].value == pytest.approx(np.deg2rad(20))
+    assert params["phi_B"].value == 0 and not params["phi_B"].vary
 
 
 def test_hsvd_threshold_is_a_linewidth():

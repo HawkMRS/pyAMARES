@@ -3,6 +3,7 @@ import matplotlib.pyplot as plt
 import nmrglue as ng
 import numpy as np
 from loguru import logger
+from scipy.signal import lfilter
 
 
 def interleavefid(fid):
@@ -54,6 +55,62 @@ def uninterleave(fid):
             f"This function requires a 1D or 2D array, but received an array with shape {fid.shape}."
         )
     return fid2
+
+
+def frequency_axis(npts, sw):
+    """
+    Frequencies of the points of a spectrum calculated with ``ng.proc_base.fft``. New in 0.3.41.
+
+    Args:
+        npts (int): The number of points.
+        sw (float): The spectral width in Hz.
+
+    Returns:
+        numpy.ndarray: The frequencies in Hz, from ``-sw / 2`` to ``sw / 2 - sw / npts`` if ``npts`` is even.
+    """
+    return np.fft.fftshift(np.fft.fftfreq(npts, 1.0 / sw))
+
+
+def apply_fir_filters(fid, fir_filters):
+    """
+    Apply the filters of ``filter_fid_by_ppm`` to another FID, e.g. to the model. New in 0.3.41.
+
+    Args:
+        fid (numpy.ndarray): A complex FID, or a 2D array with one FID per column.
+        fir_filters (list or None): Tuples of the filter coefficients and the ppm range, from ``filter_fid_by_ppm``.
+
+    Returns:
+        numpy.ndarray: The filtered FID. As in ``MPFIR``, its last points are 0.
+    """
+    for fir_h, _ in fir_filters or ():
+        lost = len(fir_h) - 1
+        filtered = lfilter(np.flip(fir_h), 1, fid, axis=0)[lost:]
+        fid = np.concatenate([filtered, np.zeros((lost, *fid.shape[1:]))])
+    return fid
+
+
+def check_fir_filters(opts):
+    """
+    Return the filters of ``filter_fid_by_ppm`` that belong to ``opts.fid``. New in 0.3.41.
+
+    They are removed from ``opts`` if ``opts.fid`` was replaced by an FID without the filter.
+    """
+    fir_filters = getattr(opts, "fir_filters", None)
+    if fir_filters:
+        filtered_points = len(opts.fid) - len(fir_filters[-1][0]) + 1
+        if np.any(opts.fid[filtered_points:]):  # They are 0 after the filter
+            logger.warning(
+                "The FID was replaced after filter_fid_by_ppm, so it is fitted without the filter."
+            )
+            opts.fir_filters = None
+            return None
+    return fir_filters
+
+
+def model_fid(params, opts):
+    """Complex model FID, with the same filters as ``opts.fid``. New in 0.3.41."""
+    model = uninterleave(multieq6(params, opts.timeaxis))
+    return apply_fir_filters(model, getattr(opts, "fir_filters", None))
 
 
 def equation6(x, ak=75, fk=0, dk=50, phi=0, g=0):
@@ -281,7 +338,15 @@ def remove_zero_padding(fid, threshold=1e-10, window_size=5):
     # return fid[:cutoff_idx], cutoff_idx
 
 
-def process_fid(fid, deadtime=0.0, sw=10000, lb=5.0, ifphase=False, ifplot=False):
+def process_fid(
+    fid,
+    deadtime=0.0,
+    sw=10000,
+    lb=5.0,
+    ifphase=False,
+    ifplot=False,
+    phase_ref=None,
+):
     """
     Processes an FID signal, applies exponential linbroadening,
     performs FFT, and optionally phases and plots the spectrum.
@@ -293,6 +358,8 @@ def process_fid(fid, deadtime=0.0, sw=10000, lb=5.0, ifphase=False, ifplot=False
         lb (float, optional): Line broadening factor in Hz. Defaults to 5.0
         ifphase (bool, optional): If True, apply phase correction. Defaults to False.
         ifplot (bool, optional): If True, plot the spectrum. Defaults to False.
+        phase_ref (ndarray, optional): The FID whose first 10 points give the 0th order phase (new in 0.3.41).
+          Use the same one for spectra that are compared. Defaults to None, which means ``fid``.
 
     Returns:
         1D numpy array: The processed spectrum.
@@ -300,12 +367,13 @@ def process_fid(fid, deadtime=0.0, sw=10000, lb=5.0, ifphase=False, ifplot=False
     fidpt = len(fid)
     dwelltime = 1 / sw  # noqa F841  #place holder
     # timeaxis = np.arange(0, dwelltime * fidpt, dwelltime) + deadtime
-    Hz = np.linspace(-sw / 2, sw / 2, fidpt)
+    Hz = frequency_axis(fidpt, sw)
     fid2 = ng.proc_base.em(fid, lb / sw)  # Exponential apodization
     spec = ng.proc_base.fft(fid2)
 
     if ifphase:
-        p0 = np.mean(np.angle(fid2[0:10]))
+        ref = fid if phase_ref is None else phase_ref
+        p0 = np.mean(np.angle(ref[0:10]))
         p1 = np.exp(-1j * (p0 + 2 * np.pi * Hz * deadtime))
         spec = spec * p1  # Phasing the spectrum
 
@@ -440,7 +508,7 @@ def simulate_fid(
     if snr_target is not None:
         fidsim = add_noise_FID(fidsim, snr_target, indsignal, pts_noise)
     if preview:
-        Hz = np.linspace(-sw / 2, sw / 2, fid_len)
+        Hz = frequency_axis(fid_len, sw)
         if snr_target is None:
             label = "Pure FID"
             plt.title("Simulated FID")

@@ -15,7 +15,7 @@ if hasattr(pd.options, "future") and hasattr(pd.options.future, "infer_string"):
 from lmfit import Parameters
 from loguru import logger
 
-from .fid import fft_params
+from .fid import apply_fir_filters, fft_params, frequency_axis
 
 # The only operators allowed in the cells of a prior knowledge file
 _ARITHMETIC_OPERATORS = {
@@ -193,7 +193,24 @@ def extract_expr(pk, MHz=120.0):
         for col in df.columns:
             for i, idx in enumerate(df.index):
                 if isinstance(df.at[idx, col], str):
-                    df.at[idx, col] = f"{paramter_prefix[i]}_{df.at[idx, col]}"
+                    prefix, expr = paramter_prefix[i], df.at[idx, col]
+                    if re.match(r"[^\W\d]", expr):  # A letter or _
+                        df.at[idx, col] = f"{prefix}_{expr}"
+                        continue
+                    # The peak is not at the beginning, e.g. 0.3*Cr
+                    peaks = [str(peak) for peak in df.columns]
+                    new_expr = re.sub(
+                        r"(?<![\w.])[^\W\d]\w*",
+                        lambda m: f"{prefix}_{m[0]}" if m[0] in peaks else m[0],
+                        expr,
+                    )
+                    if new_expr == expr:
+                        raise ValueError(
+                            f"Cannot read {pk.iloc[i + 1][col]!r}, the {idx} of {col} in the prior knowledge. "
+                            "Write a link with the name of another peak, e.g. Cr*0.3 or Cr+0.158ppm, "
+                            "and a value as a number without a unit."
+                        )
+                    df.at[idx, col] = new_expr
                 elif df.at[idx, col] is None:
                     continue
         return df
@@ -385,7 +402,7 @@ def generateparameter(
         g_global (float, optional): Global value for the ``g`` parameter. Defaults to 0.0. If set to False,
           the g values specified in the prior knowledge will be used.
         parameter_prefix (list of str, optional): List of parameter prefixes (e.g., ak, freq, dk, phi, g). Defaults to ['ak', 'freq', 'dk', 'phi', 'g'].
-        delta_phase_rad (float, optional): Additional phase shift (in radians) to be applied to the prior knowledge phase values. Defaults to 0.0.
+        delta_phase_rad (float, optional): Additional phase shift (in radians), added to the starting phases in the prior knowledge. Defaults to 0.0. See ``delta_phase`` of ``initialize_FID``.
 
     Returns:
         lmfit.Parameters: Parameters object with initialized parameters for modeling.
@@ -516,7 +533,8 @@ def preprocess_fid(fid, opts):
     Returns:
         numpy.ndarray: The FID after truncation, axis flip, carrier shift and normalization. With
         ``normalize_fid``, it is divided by the same number as ``opts.fid``, not by its own maximum,
-        so that the amplitudes of different FIDs can be compared.
+        so that the amplitudes of different FIDs can be compared. If ``opts`` is from ``filter_fid_by_ppm``,
+        the same filter is applied, too (new in 0.3.41).
 
     Raises:
         ValueError: If the raw FID does not have as many points as the one passed to ``initialize_FID``.
@@ -532,7 +550,7 @@ def preprocess_fid(fid, opts):
         fid = np.conj(fid)
     if steps["carrier"] != 0:
         fid = fid * np.exp(1j * 2 * np.pi * steps["carrier"] * opts.MHz * opts.timeaxis)
-    return fid / opts.norm_factor
+    return apply_fir_filters(fid / opts.norm_factor, getattr(opts, "fir_filters", None))
 
 
 def initialize_FID(
@@ -589,7 +607,14 @@ def initialize_FID(
               variance of one (real or imaginary) channel of the FID. It is also used for the ``SNR`` column
               of the results instead of the FID-tail noise estimate.
 
-        delta_phase (float, optional): Additional phase shift (in degrees) to be applied to the prior knowledge phase values. Defaults to 0.0.
+        delta_phase (float, optional): Additional phase shift (in degrees), added to the starting phases in the prior
+          knowledge. Defaults to 0.0. **Some GE 7T scanners may need it**, because the phase of their FIDs is arbitrary and
+          can change from scan to scan. A fit that starts far from the true phase can fail: if it is off by about 180
+          degrees, ``leastsq`` can fit almost all amplitudes as 0. Use ``preview=True`` to compare the phases of the FID and the
+          prior knowledge. Set ``delta_phase`` for each scan, and correct the phases of such scans before averaging them.
+
+          The FID itself and the limits in the prior knowledge do not change. The new phases must therefore be inside
+          their limits, e.g. ``(-180, 180)``, or they are set to the nearest limit. Fixed phases are not shifted.
 
     Returns:
         argparse.Namespace: An object containing FID fitting parameters.
@@ -618,8 +643,8 @@ def initialize_FID(
     # TD = fidpt * 2
     # at = TD / (2 * sw)
 
-    ppm = np.linspace(-sw / 2, sw / 2, fidpt) / np.abs(MHz)
-    Hz = np.linspace(-sw / 2, sw / 2, fidpt)
+    Hz = frequency_axis(fidpt, sw)
+    ppm = Hz / np.abs(MHz)
 
     opts = argparse.Namespace()
     opts.deadtime = deadtime

@@ -1,17 +1,28 @@
 import ast
+from functools import reduce
 
 import matplotlib.pyplot as plt
+import nmrglue as ng
 import numpy as np
 import scipy
 import sympy
 from loguru import logger
 from sympy.parsing import sympy_parser
 
-from ..kernel import Jac6, multieq6, uninterleave
+from ..kernel import Jac6, interleavefid, uninterleave
+from ..kernel.fid import apply_fir_filters, model_fid
 from .report import report_crlb
 
 
-def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=False):
+def calculateCRB(
+    D,
+    variance,
+    P=None,
+    verbose=False,
+    condthreshold=1e11,
+    cond=False,
+    return_cov=False,
+):
     """
     Calculates the Cramer-Rao Bound (CRB) for parameter estimation error.
 
@@ -25,23 +36,26 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
         verbose (bool, optional): If True, prints detailed information about the computation. Defaults to False.
         condthreshold (float, optional): Condition number threshold to identify ill-conditioned matrices. Defaults to 1e11.
         cond (bool, optional): If True, also returns a boolean indicating if the Fisher information matrix is ill-conditioned.
+        return_cov (bool, optional): If True, the covariance matrix is returned, too, e.g. for the CRLB of a sum of
+          amplitudes. New in 0.3.41. Defaults to False.
 
     Returns:
         numpy.ndarray or boolean: The square root of the diagonal elements of the CRB covariance matrix, indicating the lower bound on the standard deviation of the parameter estimates.
           They are NaN for parameters that have no effect on the FID, e.g. the phase of a peak whose amplitude is 0.
           If ``cond`` is True, a boolean indicating if the Fisher information matrix is ill-conditioned.
+          If ``return_cov`` is True, a tuple of the CRLBs and the covariance matrix.
 
     References:
         1. S Cavassila et al NMR Biomed. 2001 Jun;14(4):278-83.
         2. Purvis et al, OXSA: An open-source magnetic resonance spectroscopy analysis toolbox in MATLAB. PLoS ONE 12(9): e0185356.
     """
     if P is not None and P.shape[1] == 0:  # All parameters are fixed
-        return False if cond else np.zeros(P.shape[0])
+        crlb = np.zeros(P.shape[0])
+        return False if cond else (crlb, np.diag(crlb)) if return_cov else crlb
     D = uninterleave(D)
     Dmat = np.dot(D.conj().T, D)
     if verbose:
         logger.debug(f"D.shape={D.shape} Dmat.shape={Dmat.shape}")
-        logger.debug(f"P.shape={str(P.shape)}")
 
     # Compute the Fisher information matrix
     if P is None:  # No prior knowledge
@@ -56,7 +70,8 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
     no_effect = np.diag(Fisher) == 0
     unknown = (P[:, no_effect] != 0).any(axis=1)
     if no_effect.all():
-        return False if cond else np.where(unknown, np.nan, 0.0)
+        crlb = np.where(unknown, np.nan, 0.0)
+        return False if cond else (crlb, np.diag(crlb)) if return_cov else crlb
     Fisher = Fisher[np.ix_(~no_effect, ~no_effect)]
     P = P[:, ~no_effect]
     # Scale the free parameters to a unit diagonal. The Fisher matrix mixes units (amplitude, Hz, rad), so its
@@ -76,6 +91,8 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
         x, residuals, rank, s = np.linalg.lstsq(Fisher, P.T, rcond=None)
         CRBcov = P @ x
 
+    covariance = CRBcov.copy()  # With the negative covariances between the parameters
+    covariance[unknown, :] = covariance[:, unknown] = np.nan
     # Ensure non-negative covariance values
     if np.min(CRBcov) < 0:
         if verbose:
@@ -96,7 +113,8 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
         msg.append(f"Max mDTD: {np.max(Dmat):.2e}")
         msg_string = "\n    ".join(msg)
         logger.debug(msg_string)
-    return np.where(unknown, np.nan, np.sqrt(np.diag(CRBcov)))
+    crlb = np.where(unknown, np.nan, np.sqrt(np.diag(CRBcov)))
+    return (crlb, covariance) if return_cov else crlb
 
 
 def evaluateCRB(outparams, opts, P=None, Jacfunc=Jac6, verbose=False):
@@ -108,6 +126,10 @@ def evaluateCRB(outparams, opts, P=None, Jacfunc=Jac6, verbose=False):
     matrix, calculates the residuals between model predictions and actual data,
     computes the variance of these residuals, and then calculates the CRB
     based on this information.
+
+    If only a part of the spectrum was fitted, with ``fit_range`` or after ``filter_fid_by_ppm``, only this part is used
+    (**changed in 0.3.41**). With ``noise_var="OXSA"``, the noise variance is then the sum of squares of the residual in
+    this part, divided by the number of (real and imaginary) data points minus the number of free parameters.
 
     Args:
         outparams: Output parameters from the lmfit fitting results.
@@ -123,7 +145,20 @@ def evaluateCRB(outparams, opts, P=None, Jacfunc=Jac6, verbose=False):
         Note: ``opts`` will be modified in place.
     """
     opts.D = Jacfunc(outparams, opts.timeaxis)
-    opts.residual = uninterleave(multieq6(outparams, opts.timeaxis)) - opts.fid
+    fir_filters = getattr(opts, "fir_filters", None) or []
+    if fir_filters:
+        opts.D = interleavefid(apply_fir_filters(uninterleave(opts.D), fir_filters))
+    opts.residual = model_fid(outparams, opts) - opts.fid
+    D = opts.D
+    points = getattr(opts, "fitted_points", None)  # From fitAMARES
+    if points is not None:
+
+        def fitted_part(fids):
+            # With 1 / sqrt(n), the noise variance of a point is the same as in the FID
+            spectra = ng.proc_base.fft(fids.T).T / np.sqrt(len(opts.fid))
+            return spectra[slice(*points)]
+
+        D = interleavefid(fitted_part(uninterleave(opts.D)))
     # noise_var may be a method name (str) or an externally measured variance (number)
     noise_var = opts.noise_var
     is_str = isinstance(noise_var, str)
@@ -132,7 +167,14 @@ def evaluateCRB(outparams, opts, P=None, Jacfunc=Jac6, verbose=False):
             "Estimated CRLBs are calculated using the default noise variance "
             "estimation used by OXSA."
         )
-        opts.variance = np.var(opts.residual.real)
+        if points is None:
+            opts.variance = np.var(opts.residual.real)
+        else:
+            residual = fitted_part(opts.residual)
+            free = D.shape[1] if P is None else P.shape[1]
+            opts.variance = np.sum(np.abs(residual) ** 2) / max(
+                1, 2 * len(residual) - free
+            )
         # OXSA style, the "noise as SD in TD from TD residue" option selected in the
         # Result Window of jMRUI V7.
     elif is_str and noise_var.lower().startswith("jmrui"):
@@ -140,7 +182,13 @@ def evaluateCRB(outparams, opts, P=None, Jacfunc=Jac6, verbose=False):
             "Estimated CRLBs are calculated using the default noise variance "
             "estimation used by jMRUI."
         )
-        opts.variance = np.var(opts.fid[-len(opts.fid) // 10 :].real)
+        end = len(opts.fid) - sum(len(fir_h) - 1 for fir_h, _ in fir_filters)
+        opts.variance = np.var(opts.fid[:end][-len(opts.fid) // 10 :].real)
+        if (
+            fir_filters
+        ):  # They also reduce the noise. This is the variance before the filters
+            fir_h = reduce(np.convolve, [fir_h for fir_h, _ in fir_filters])
+            opts.variance /= np.sum(np.abs(fir_h) ** 2)
         # jMRUI style, "noise as SD in TD from TD FID tall option selected in the
         # Result Window of jMRUI V7" (I hard-coded last 10% points)
     else:
@@ -159,7 +207,9 @@ def evaluateCRB(outparams, opts, P=None, Jacfunc=Jac6, verbose=False):
         plt.plot(opts.residual.real)
         plt.title("residual")
         plt.show()
-    opts.crlb = calculateCRB(opts.D, opts.variance, P=P, verbose=verbose)
+    opts.crlb, opts.crlb_cov = calculateCRB(
+        D, opts.variance, P=P, verbose=verbose, return_cov=True
+    )
     opts.resultpd = report_crlb(outparams=outparams, crlb=opts.crlb, Jacfunc=Jacfunc)
     return opts.crlb
 

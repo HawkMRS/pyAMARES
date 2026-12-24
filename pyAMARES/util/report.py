@@ -92,7 +92,7 @@ def highlight_rows_crlb_less_than_02(row):
     ]
 
 
-def sum_multiplets(df):
+def sum_multiplets(df, amplitude_cov=None):
     """
     Sums amplitude and standard deviation for multiplets
     with the same base name in the given DataFrame.
@@ -101,9 +101,15 @@ def sum_multiplets(df):
     and aggregates the columns, summing amplitude and standard deviation
     but taking the first value for other columns like chemical shift.
 
+    The CRLB(%) of a multiplet is that of its summed amplitude (**new in 0.3.41**). It was that of the first line,
+    which is only the same if the amplitudes of all lines are linked with fixed ratios. The summed ``sd`` is an upper
+    limit if they are not linked.
+
     Parameters:
         df (DataFrame): DataFrame with columns including 'amplitude',
             'sd', 'chem shift(ppm)'
+        amplitude_cov (numpy.ndarray, optional): Covariance matrix of the amplitudes in ``df`` from the CRLBs.
+            If None, the CRLB(%) of the first line is used.
 
     Returns:
         DataFrame: DataFrame grouped and aggregated on base peak names
@@ -126,7 +132,17 @@ def sum_multiplets(df):
     grouped_df = df.groupby(base_names).agg(agg_funcs)
 
     # return grouped_df.sort_values('chem shift(ppm)')
-    return grouped_df.reindex(grouped_peak_list)
+    grouped_df = grouped_df.reindex(grouped_peak_list)
+    if amplitude_cov is not None:
+        for name in grouped_peak_list:
+            lines = np.flatnonzero(base_names == name)
+            if len(lines) > 1:
+                variance = np.maximum(amplitude_cov[np.ix_(lines, lines)].sum(), 0)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    grouped_df.loc[name, "CRLB(%)"] = np.divide(
+                        100 * np.sqrt(variance), grouped_df.loc[name, "amplitude"]
+                    )
+    return grouped_df
 
 
 def contains_non_numeric_strings(df):
@@ -330,7 +346,14 @@ def report_amares(outparams, fid_parameters, verbose=False):
     fid_parameters.result_multiplets = result  # Keep the multiplets
     # Sum multiplets if needed
     if contains_non_numeric_strings(result):  # assigned peaks in the index
-        fid_parameters.result_sum = sum_multiplets(result)
+        names = resulttable["name"].to_list()
+        rows = [names.index("ak_" + peak) for peak in peaklist]
+        # Negative amplitudes were made positive above
+        signs = np.where(resulttable["value"].iloc[rows] < 0, -1, 1)
+        amplitude_cov = fid_parameters.crlb_cov[np.ix_(rows, rows)]
+        fid_parameters.result_sum = sum_multiplets(
+            result, amplitude_cov * np.outer(signs, signs)
+        )
         # Sum the amplitude of each multiplets. For example, make BATP, BATP2, BATP3 as BATP
         if if_style:
             styled_df = fid_parameters.result_sum.style.apply(
@@ -344,35 +367,20 @@ def report_amares(outparams, fid_parameters, verbose=False):
                 fid_parameters.result_sum
             )  # python 3.7 and older may not support Jinja2
             simple_df = extract_key_parameters(fid_parameters.result_sum)
-    else:  # all numers, HSVD assigned parameters
+        fid_parameters.metabolites = fid_parameters.result_sum.index.to_list()
+    else:  # All names are numbers, e.g. from HSVDinitializer. There are no multiplets to sum
+        # Remove the results of an earlier fit with prior knowledge, which do not belong to this fit
+        for name in ("result_sum", "metabolites"):
+            if hasattr(fid_parameters, name):
+                delattr(fid_parameters, name)
         if if_style:
-            styled_df = fid_parameters.result_multiplets.style.apply(
+            styled_df = result.style.apply(
                 highlight_rows_crlb_less_than_02, axis=1
             ).format("{:.3f}")
-            if hasattr(fid_parameters, "result_sum"):
-                simple_df = highlight_dataframe(
-                    extract_key_parameters(fid_parameters.result_sum)
-                )
-            else:
-                simple_df = None
-                logger.warning(
-                    "There is no result_sum generated, simple_df is set to None"
-                )
+            simple_df = highlight_dataframe(extract_key_parameters(result))
         else:
-            styled_df = (
-                fid_parameters.result_multiplets
-            )  # python 3.7 and older may not support Jinja2
-            if hasattr(fid_parameters, "result_sum"):
-                simple_df = extract_key_parameters(fid_parameters.result_sum)
-            else:
-                simple_df = None
-                logger.warning(
-                    "There is no result_sum generated, simple_df is set to None"
-                )
-    if hasattr(fid_parameters, "result_sum"):
-        fid_parameters.metabolites = fid_parameters.result_sum.index.to_list()
-    else:
-        logger.debug("There is no result_sum generated, probably there is only 1 peak")
+            styled_df = result  # python 3.7 and older may not support Jinja2
+            simple_df = extract_key_parameters(result)
     fid_parameters.styled_df = styled_df
     fid_parameters.simple_df = simple_df
     return styled_df

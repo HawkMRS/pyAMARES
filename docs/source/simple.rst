@@ -80,7 +80,7 @@ Run pyAMARES
             out2.result_sum.to_csv('simple_example.csv')   # Save table to CSV spreadsheet
             out2.plotParameters.lb = 2.0  # Line Broadening factor for visualization
             out2.plotParameters.ifphase = True  # Phase the spectrum for visualization
-            pyAMARES.plotAMARES(fid_parameters=out1, filename='simple_example.svg')  # Save plot to SVG
+            pyAMARES.plotAMARES(fid_parameters=out2, filename='simple_example.svg')  # Save plot to SVG
 
       .. tab:: Standalone Script
 
@@ -101,7 +101,7 @@ Run pyAMARES
             usage: amaresFit [-h] -f fid file name [-p Prior Knowledge Spreadsheet] [-o output prefix] [--MHz B0] [--sw Hz] [--deadtime seconds]
                            [--normalize_fid] [--flip_axis] [--ifphase] [--lb float] [--preview] [--carrier ppm]
                            [--truncate_initial_points number of points] [--g_global float g for all peaks] [--ppm_offset offset in ppm]
-                           [--xlim xmin xmax] [--use_hsvd] [--num_of_component number of components] [--method leastsq or least_squares] [--ifplot]
+                           [--xlim xmin xmax] [--delta_phase phase in degrees] [--use_hsvd] [--num_of_component number of components] [--method leastsq or least_squares] [--ifplot]
 
             PyAMARES Command Line Interface
 
@@ -130,6 +130,9 @@ Run pyAMARES
             --ppm_offset offset in ppm
                                     Adjust the chemical shift in prior knowledge file
             --xlim xmin xmax      The x-axis limits for the preview plot in ppm
+            --delta_phase phase in degrees
+                                    Additional phase shift in degrees, added to the starting phases in the prior knowledge. Some
+                                    GE 7T scanners may need it, because the phase of their FIDs is arbitrary
             --use_hsvd            Use HSVD for initial parameter generation. The prior knowledge file is then ignored
             --num_of_component number of components
                                     Number of components for HSVD decomposition
@@ -162,7 +165,7 @@ Run pyAMARES
          usage: amaresFit [-h] -f fid file name [-p Prior Knowledge Spreadsheet] [-o output prefix] [--MHz B0] [--sw Hz] [--deadtime seconds]
                         [--normalize_fid] [--flip_axis] [--ifphase] [--lb float] [--preview] [--carrier ppm]
                         [--truncate_initial_points number of points] [--g_global float g for all peaks] [--ppm_offset offset in ppm]
-                        [--xlim xmin xmax] [--use_hsvd] [--num_of_component number of components] [--method leastsq or least_squares] [--ifplot]
+                        [--xlim xmin xmax] [--delta_phase phase in degrees] [--use_hsvd] [--num_of_component number of components] [--method leastsq or least_squares] [--ifplot]
 
          PyAMARES Command Line Interface
 
@@ -191,6 +194,9 @@ Run pyAMARES
          --ppm_offset offset in ppm
                                  Adjust the chemical shift in prior knowledge file
          --xlim xmin xmax      The x-axis limits for the preview plot in ppm
+         --delta_phase phase in degrees
+                                 Additional phase shift in degrees, added to the starting phases in the prior knowledge. Some
+                                 GE 7T scanners may need it, because the phase of their FIDs is arbitrary
          --use_hsvd            Use HSVD for initial parameter generation. The prior knowledge file is then ignored
          --num_of_component number of components
                                  Number of components for HSVD decomposition
@@ -244,7 +250,7 @@ Run pyAMARES
       out2.result_sum.to_csv('simple_example.csv')   # Save table to CSV spreadsheet
       out2.plotParameters.lb = 2.0  # Line Broadening factor for visualization
       out2.plotParameters.ifphase = True  # Phase the spectrum for visualization
-      pyAMARES.plotAMARES(fid_parameters=out1, filename='simple_example.svg')  # Save plot to SVG
+      pyAMARES.plotAMARES(fid_parameters=out2, filename='simple_example.svg')  # Save plot to SVG
 
    
 Fitting Result
@@ -263,7 +269,7 @@ The fitting result figure has two panels. The top panel shows the original spect
 
 By default, both panels are plotted **without** phasing. The bottom panel draws each component exactly as fitted, including its fitted phase and the first-order phase caused by the dead time, so the components can appear in a mixed absorptive/dispersive lineshape. Because AMARES fits in the time domain, the displayed lineshape does not affect quantification. At users' request, two options in ``plotParameters`` phase the spectra for **visualization** only. **Note** that they do not affect the fitting or the result tables.
 
-- ``plotParameters.ifphase`` (default ``False``): applies 0th and 1st order phasing to the spectra in the top panel. The phase is estimated from the first points of the FID.
+- ``plotParameters.ifphase`` (default ``False``): applies 0th and 1st order phasing to the spectra in the top panel. The phase is estimated from the first points of the fitted FID, and used for all spectra in this panel (New after version 0.3.41).
 - ``plotParameters.ifphase_components`` (default ``False``, New after version 0.3.35): plots each fitted component in the bottom panel as a phase-corrected peak, i.e., a positive, symmetric (absorptive) lineshape. The fitted phase of each component is set to zero and its FID is evaluated from time zero, which removes the dead-time phase. The fitted parameters are not changed.
 
 .. code-block:: python

@@ -133,6 +133,8 @@ def run_parallel_fitting_with_progress(
           If False, ``fid_arrs`` are fitted as they are, as in earlier versions. A warning is shown if ``FIDobj_shared``
           was initialized with any of these steps, because the results are wrong if ``fid_arrs`` are raw FIDs. Ignore
           it if you have already applied the steps to ``fid_arrs`` yourself.
+          If ``FIDobj_shared`` is from ``filter_fid_by_ppm``, True also applies its filter to each FID, and False ignores
+          the filter, with a warning (**new in 0.3.41**).
         fit_kws (dict, str or None, optional, default ``"legacy"``): **New in 0.3.40.** When to stop each fit. The default is
           not the same as in ``pyAMARES.lmfit.fitAMARES``, which describes the rules in detail.
 
@@ -166,6 +168,14 @@ def run_parallel_fitting_with_progress(
             f"FIDobj_shared was initialized with {used}, but preprocess=False, so fid_arrs are fitted "
             "as they are. If they are raw FIDs, the results will be wrong: use preprocess=True."
         )
+    if not preprocess and getattr(FIDobj_shared, "fir_filters", None):
+        # The FIDs may be unfiltered, or have other filters, so the one of the shared object cannot be used
+        FIDobj_shared.fir_filters = None
+        logger.warning(
+            "FIDobj_shared is from filter_fid_by_ppm, but preprocess=False, so fid_arrs are fitted as they are, without "
+            "a filter in the model. If they are filtered, the amplitudes and phases will be wrong: use the FIDs "
+            "before the filter and preprocess=True."
+        )
     if fid_arrs.shape[1] != len(FIDobj_shared.timeaxis):
         raise ValueError(
             f"The FIDs in fid_arrs have {fid_arrs.shape[1]} points, but FIDobj_shared has "
@@ -179,14 +189,9 @@ def run_parallel_fitting_with_progress(
             f"The largest value of the FIDs is {largest:.1e}. With fit_kws='legacy', the default, the fits can stop too "
             "early because of these units. Normalize the FIDs or use fit_kws=None."
         )
-    try:
-        del FIDobj_shared.styled_df
-    except AttributeError:
-        logger.warning("There is no styled_df!")
-    try:
-        del FIDobj_shared.simple_df
-    except AttributeError:
-        logger.warning("There is no simple_df!")
+    for name in ("styled_df", "simple_df"):  # Not needed by the workers
+        if hasattr(FIDobj_shared, name):
+            delattr(FIDobj_shared, name)
     timebefore = datetime.now()
     results = []
 
@@ -246,9 +251,10 @@ def run_parallel_fitting_with_progress(
 
     aborted = sum(table is not None and table.attrs["aborted"] for table in results)
     if aborted:
+        legacy = isinstance(fit_kws, str)
         logger.warning(
             f"{aborted} of {len(results)} fits stopped at the largest number of function evaluations, before they converged. "
-            "To let them continue, use fit_kws=None or a larger max_nfev. This takes longer."
+            f"To let them continue, use {'fit_kws=None or ' if legacy else ''}a larger max_nfev in fit_kws. This takes longer."
         )
 
     logger.log(
