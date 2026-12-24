@@ -112,7 +112,8 @@ Run pyAMARES
             -p Prior Knowledge Spreadsheet, --priorknowledgefile Prior Knowledge Spreadsheet
                                     Path to xlsx or csv file containing prior knowledge parameters
             -o output prefix, --output output prefix
-                                    prefix of saved html report and images
+                                    prefix of the saved csv table, html report and svg image. By default, they are saved to the
+                                    current directory with the name of the FID file, e.g. fid_amares.csv for fid.txt
             --MHz B0              The field strength in MHz
             --sw Hz               The spectral width in Hz
             --deadtime seconds    The dead time or begin time before the FID signal starts
@@ -129,7 +130,7 @@ Run pyAMARES
             --ppm_offset offset in ppm
                                     Adjust the chemical shift in prior knowledge file
             --xlim xmin xmax      The x-axis limits for the preview plot in ppm
-            --use_hsvd            Use HSVD for initial parameter generation
+            --use_hsvd            Use HSVD for initial parameter generation. The prior knowledge file is then ignored
             --num_of_component number of components
                                     Number of components for HSVD decomposition
             --method leastsq or least_squares
@@ -172,7 +173,8 @@ Run pyAMARES
          -p Prior Knowledge Spreadsheet, --priorknowledgefile Prior Knowledge Spreadsheet
                                  Path to xlsx or csv file containing prior knowledge parameters
          -o output prefix, --output output prefix
-                                 prefix of saved html report and images
+                                 prefix of the saved csv table, html report and svg image. By default, they are saved to the
+                                 current directory with the name of the FID file, e.g. fid_amares.csv for fid.txt
          --MHz B0              The field strength in MHz
          --sw Hz               The spectral width in Hz
          --deadtime seconds    The dead time or begin time before the FID signal starts
@@ -189,7 +191,7 @@ Run pyAMARES
          --ppm_offset offset in ppm
                                  Adjust the chemical shift in prior knowledge file
          --xlim xmin xmax      The x-axis limits for the preview plot in ppm
-         --use_hsvd            Use HSVD for initial parameter generation
+         --use_hsvd            Use HSVD for initial parameter generation. The prior knowledge file is then ignored
          --num_of_component number of components
                                  Number of components for HSVD decomposition
          --method leastsq or least_squares

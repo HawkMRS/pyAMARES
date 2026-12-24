@@ -78,7 +78,6 @@ Cramer Rao Lower Bound Estimation
 .. automodule:: pyAMARES.util.crlb
    :members:
    :show-inheritance:
-   :exclude-members: extract_strengs, get_matches
 
 AMARES Report Generation
 ~~~~~~~~~~~~~~~~~~~~~~~~

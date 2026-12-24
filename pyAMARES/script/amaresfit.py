@@ -1,4 +1,5 @@
 import argparse
+import os
 import sys
 
 import pyAMARES
@@ -30,7 +31,8 @@ def main():
         type=str,
         default=None,
         metavar="output prefix",
-        help="prefix of saved html report and images",
+        help="prefix of the saved csv table, html report and svg image. By default, they are saved to the "
+        "current directory with the name of the FID file, e.g. fid_amares.csv for fid.txt",
     )
     parser.add_argument(
         "--MHz",
@@ -133,7 +135,7 @@ def main():
     parser.add_argument(
         "--use_hsvd",
         action="store_true",
-        help="Use HSVD for initial parameter generation",
+        help="Use HSVD for initial parameter generation. The prior knowledge file is then ignored",
     )
     parser.add_argument(
         "--num_of_component",
@@ -155,6 +157,10 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.output is None:
+        fid_name = os.path.splitext(os.path.basename(args.fid_data))[0]
+        args.output = f"{fid_name}_amares"
+        print(f"No -o given, the results will be saved as {args.output}.*")
 
     # Load FID data from file
     # fid = np.load(args.fid_data)
@@ -176,6 +182,7 @@ def main():
         ppm_offset=args.ppm_offset,
         g_global=args.g_global,
         delta_phase=args.delta_phase,
+        truncate_initial_points=args.truncate_initial_points,
     )
 
     if args.use_hsvd:

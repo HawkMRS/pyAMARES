@@ -36,7 +36,7 @@ def fid_parameters():
 def test_hsvd_preview_with_filtered_components(fid_parameters, use_prior_knowledge):
     """preview=True must not fail when components broader than lw_threshold are dropped.
 
-    With lw_threshold=150 Hz, HSVD component 9 (~174 Hz) of the 12 is dropped while
+    With lw_threshold=48 Hz, HSVD component 9 (~55 Hz) of the 12 is dropped while
     component 11 is kept, which used to raise an IndexError in preview_HSVD.
     """
     fitting_parameters = fid_parameters.initialParams if use_prior_knowledge else None
@@ -44,7 +44,7 @@ def test_hsvd_preview_with_filtered_components(fid_parameters, use_prior_knowled
         fid_parameters=fid_parameters,
         fitting_parameters=fitting_parameters,
         num_of_component=12,
-        lw_threshold=150,
+        lw_threshold=48,
     )
     with contextlib.redirect_stdout(io.StringIO()):
         params_ref = pyAMARES.HSVDinitializer(preview=False, **kwargs)

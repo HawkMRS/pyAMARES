@@ -75,18 +75,6 @@ def safe_convert_to_numeric(x):
         return x
 
 
-def refindall(expr):
-    # Work in the same way as matches = re.findall(r"(\d+)(Hz|ppm)", expr) but support decimals
-    expr = expr.replace(" ", "")
-    pattern = re.compile(r"([-+]?\d+(\.\d+)?)(Hz|ppm)?")
-    match = pattern.search(expr)
-    if match:
-        number = match.group(1)
-        unit = match.group(3) if match.group(3) else ""
-        return [(number, unit)]
-    return [("", "")]
-
-
 def evaluate_expression_with_units(expr, row, MHz):
     """
     Evaluate an expression containing numeric values with ``Hz`` or ``ppm`` units,
@@ -104,7 +92,6 @@ def evaluate_expression_with_units(expr, row, MHz):
     expr = expr.replace(" ", "")  # 2024/06/23 Remove spaces in such as 15 ppm
     # matches = re.findall(r"(\d+)(Hz|ppm)", expr)  #2025-03-15: This one does not handle float numbers
     matches = re.findall(r"(\d+(?:\.\d+)?)(Hz|ppm)", expr)
-    # matches = refindall(expr)
     for match in matches:
         number, unit = match
         if unit == "ppm":
@@ -177,20 +164,18 @@ def extract_expr(pk, MHz=120.0):
         - The processed expression string or None for non-string inputs.
         """
         if isinstance(expr, str):
-            # Find all parts of the expression that match a pattern like '15Hz' or '15ppm'
             expr = expr.replace(" ", "")  # 2024/06/23 Remove spaces in such as 15 ppm
-            # matches = re.findall(r"(\d+)(Hz|ppm)", expr)
-            matches = refindall(expr)
-            for match in matches:
-                number, unit = match
-                if unit == "ppm":
-                    # 2024/06/23. This function is used to process in Parameters(), where ppm should be convert to Hz.
-                    # Note this is different from the evaluate_expression_with_units, where chemical shift is ppm and Hz should be converted
-                    converted_value = str(float(number) * MHz)
-                    expr = expr.replace(number + unit, converted_value)
-                elif unit == "Hz":
-                    expr = expr.replace(unit, "")
-            return expr
+            # 2024/06/23. This function is used to process in Parameters(), where ppm should be convert to Hz.
+            # Note this is different from the evaluate_expression_with_units, where chemical shift is ppm and Hz should be converted
+            # Only numbers with a unit are replaced: the sign of the offset is kept, and so are the digits
+            # of a peak name, e.g. BATP2-15Hz
+            return re.sub(
+                r"(\d*\.?\d+)(Hz|ppm)",
+                lambda m: (
+                    str(float(m.group(1)) * MHz) if m.group(2) == "ppm" else m.group(1)
+                ),
+                expr,
+            )
         else:
             return None  # Return None for non-string cells
 
@@ -518,6 +503,38 @@ def generateparameter(
         return allpara, peaklist
 
 
+def preprocess_fid(fid, opts):
+    """
+    Repeat the steps of ``initialize_FID`` that change the FID for another raw FID of the same dataset.
+
+    New in 0.3.40. It is used by ``run_parallel_fitting_with_progress`` with ``preprocess=True``.
+
+    Args:
+        fid (numpy.ndarray): The raw FID, with as many points as the one passed to ``initialize_FID``.
+        opts (argparse.Namespace): The object returned by ``initialize_FID``.
+
+    Returns:
+        numpy.ndarray: The FID after truncation, axis flip, carrier shift and normalization. With
+        ``normalize_fid``, it is divided by the same number as ``opts.fid``, not by its own maximum,
+        so that the amplitudes of different FIDs can be compared.
+
+    Raises:
+        ValueError: If the raw FID does not have as many points as the one passed to ``initialize_FID``.
+    """
+    steps = opts.preprocessing
+    raw_length = len(opts.timeaxis) + steps["truncate_initial_points"]
+    if len(fid) != raw_length:
+        raise ValueError(
+            f"The raw FID has {len(fid)} points, but the one passed to initialize_FID had {raw_length}."
+        )
+    fid = np.asarray(fid)[steps["truncate_initial_points"] :]
+    if steps["flip_axis"]:
+        fid = np.conj(fid)
+    if steps["carrier"] != 0:
+        fid = fid * np.exp(1j * 2 * np.pi * steps["carrier"] * opts.MHz * opts.timeaxis)
+    return fid / opts.norm_factor
+
+
 def initialize_FID(
     fid,
     priorknowledgefile=None,
@@ -547,7 +564,7 @@ def initialize_FID(
         MHz (float): The field strength in MHz.
         sw (float): The spectral width in Hz.
         deadtime (float): The dead time or begin time in seconds before the FID signal starts.
-        normalize_fid (bool): If True, normalize the FID data.
+        normalize_fid (bool): If True, divide the FID by its largest magnitude. Its phase does not change.
         scale_amplitude (float, optional): Scaling factor applied to the amplitude parameters loaded from priorknowledgefile.
           Useful when prior knowledge amplitudes significantly differ from the FID amplitude. Defaults to 1.0 (no scaling).
         flip_axis (bool): If True, flip the FID axis by taking the complex conjugate. Useful in some GE scanners where the MNS axis needs to be flipped.
@@ -626,8 +643,17 @@ def initialize_FID(
         opts.xlim = np.array(xlim)
     opts.xlim_Hz = opts.xlim * MHz
 
+    # Kept for preprocess_fid, which repeats these steps for other FIDs of the same dataset
+    opts.preprocessing = {
+        "truncate_initial_points": truncate_initial_points,
+        "flip_axis": flip_axis,
+        "carrier": carrier,
+        "normalize_fid": normalize_fid,
+    }
+
+    opts.norm_factor = np.max(np.abs(fid)) if normalize_fid else 1.0
     if normalize_fid:
-        opts.fid = fid / np.max(fid)
+        opts.fid = fid / opts.norm_factor
     else:
         opts.fid = fid.copy()
     opts.spec = np.fft.fftshift(np.fft.fft(opts.fid))

@@ -10,3 +10,4 @@ mat73
 tqdm
 notebook
 loguru
+openpyxl

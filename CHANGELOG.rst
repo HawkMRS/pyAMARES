@@ -1,6 +1,43 @@
 Latest Changes
 --------------
 
+v0.3.40dev
+~~~~~~~~~~
+
+**Compatibility with earlier versions**
+  - Batch fits with ``run_parallel_fitting_with_progress`` stop by the same rules as before (``fit_kws="legacy"``, the default), so existing scripts give nearly the same results in about the same time. ``fit_kws=None`` uses the new rules of ``fitAMARES``. The fits then converge better, but a batch of 366 noisy 31P muscle spectra took about 3 times as long.
+  - Single fits with ``fitAMARES``, ``amaresFit`` and the web interface use new rules by default. Most results change only slightly. ``fitAMARES(..., fit_kws="legacy")`` uses the rules of earlier versions, e.g. to reproduce published results.
+  - Your own ``fit_kws`` dict in ``fitAMARES`` is used as before, with one exception: ``least_squares`` no longer uses the absolute tolerance ``gtol`` unless you set it.
+  - ``fit_kws="legacy"`` only changes when a fit stops. The fixes below are always used. The CRLBs can therefore differ from earlier versions, and so can fits that stop at ``max_nfev`` or start with an amplitude of practically 0.
+
+**Added**
+  - Added a bool ``preprocess`` (default ``False``) to ``run_parallel_fitting_with_progress``. ``initialize_FID`` applies ``truncate_initial_points``, ``flip_axis``, ``carrier`` and ``normalize_fid`` only to the FID of the shared object, not to the FIDs of the batch. Raw FIDs were therefore fitted without these steps, with wrong results and no warning. With ``preprocess=True``, the same steps are applied to each FID. With ``normalize_fid``, all FIDs are divided by the same number, so their amplitudes can be compared. With ``preprocess=False``, the results are the same as before, but a warning is shown if the shared object was initialized with any of these steps.
+  - Added ``fit_kws`` to ``run_parallel_fitting_with_progress``, with the default ``"legacy"``. It is passed to ``fitAMARES`` for each FID. Warnings are shown if some of the fits stopped before they converged, and if the values of the FIDs are so large (above 1000) or, with ``least_squares``, so small (below 1e-4) that the legacy rules can stop the fits too early.
+  - Added the option ``fit_kws="legacy"`` to ``fitAMARES``: ``xtol`` and ``ftol`` are 1e-6 * sqrt(largest value of the FID), and ``max_nfev`` is 1000.
+  - ``HSVDinitializer(..., verbose=True)`` shows a warning that lists the components dropped by ``lw_threshold`` and their linewidths.
+
+**Changed**
+  - The ``lw_threshold`` of ``HSVDinitializer`` is a linewidth in Hz, as documented. It was compared with the damping factor, which is pi times the linewidth. The default changed from 500 to 160, which is practically the same cutoff as before (159 Hz). Divide your own values by pi to get the same components as before.
+  - The default tolerance of ``fitAMARES`` (``xtol`` and ``ftol``) is always 1e-8. Batch fits are not affected. It was 1e-6 * sqrt(largest magnitude of the FID), as in OXSA, so the same data in other units gave different results, e.g. up to 2% for the 31P example multiplied by 1e7. Fitted values can change slightly, and ``leastsq`` needs up to about twice as many function evaluations. The absolute ``gtol`` of ``least_squares`` is turned off, because it stopped the fits of FIDs with small values too early.
+  - The default ``max_nfev`` of ``fitAMARES`` is 200 * (number of free parameters + 1), but at least 1000. It was always 1000, which is only about 26 iterations for the 37 free parameters of the 31P example. Fits that do not converge take longer. Batch fits are not affected.
+  - The worker processes of ``run_parallel_fitting_with_progress`` only print warnings and errors. Since v0.3.34dev, they printed up to five ``INFO`` messages for each FID. If you choose a level with ``pyAMARES.libs.logger.set_log_level``, the workers now use it on all systems. The tutorials show how to do this.
+  - If lmfit gives no standard errors, one message says that the CRLBs are used instead. It was one message for each ``sd`` column, e.g. ``a_sd is all None, use crlb instead!``.
+  - ``run_parallel_fitting_with_progress`` raises a ``ValueError`` if the FIDs do not have as many points as the FID of the shared object. Every fit failed in this case, but the log said that the fitting was completed.
+  - ``amaresFit`` without ``-o`` saves the results to the current directory with the name of the FID file, e.g. ``fid_amares.csv``. It crashed after the fit.
+
+**Fixed**
+  - A peak whose amplitude starts practically at 0, e.g. at 1e-12, no longer stays at 0 with ``leastsq``. If a weak peak was fitted as 0, it could be missing from all later fits that started from this result, e.g. in a batch. Free amplitudes now start at 1e-3 of the largest amplitude or higher. Other fits do not change.
+  - A fit with ``leastsq`` that stops at ``max_nfev`` returns the best parameters found until then, and a warning is shown (with the legacy rules, only the number of such fits in a batch). lmfit returns its last trial step, in which the first amplitude was sometimes 0, and the fit then failed with a ``LinAlgError``.
+  - The CRLBs do not depend on the units of the FID, and agree with those of OXSA for the same parameters and noise. In all earlier versions, they were wrong for FIDs with very large or very small values, e.g. a median of 3.6% instead of 5.4% for the 31P example multiplied by 1e-6. They could also be too low for the neighbors of a peak that was fitted as practically 0, e.g. 15.9% instead of 17.7%. The CRLBs of the 31P examples in their original units do not change.
+  - The amplitude CRLBs in the 129Xe tutorial change, because the values of this FID are small: from 4.8% to 7.6% for the membrane and from 12.4% to 15.8% for RBC. The old values are those of a Lorentzian membrane, with ``g`` fixed at 0, although ``g`` was fitted.
+  - A peak with an amplitude of 0, e.g. switched off with ``value=0, vary=False``, no longer raises a ``LinAlgError``. The CRLBs of its other free parameters are NaN, because the FID has no information about them.
+  - Links with an offset in the prior knowledge work with a plus sign, e.g. ``NAA+0.1ppm``, and with digits in the peak name, e.g. ``BATP2-15Hz``. Both raised a ``SyntaxError``.
+  - ``openpyxl`` is a dependency. Prior knowledge in ``.xlsx`` files could not be read in a new installation.
+  - ``normalize_fid`` divides the FID by its largest magnitude. It was divided by a complex number, which changed its phase.
+  - ``phase(deg)`` and ``CRLB(phase%)`` are no longer NaN if the phase has no bounds.
+  - ``amaresFit --truncate_initial_points`` is no longer ignored.
+  - ``HSVDinitializer`` no longer prints its internal tables.
+
 v0.3.39dev
 ~~~~~~~~~~
 
@@ -9,7 +46,10 @@ v0.3.39dev
   - The CRLBs no longer treat fixed parameters, such as ``g`` with the default ``g_global=0.0``, as unknown if no parameters are linked in the prior knowledge or after ``HSVDinitializer`` without prior knowledge. These CRLBs were too large, by about 25% for the two peaks in the HSVD tutorial.
   - ``create_pmatrix`` assigns every link to the right parameter if some parameters are linked to a fixed parameter, or to a parameter that is linked itself. The CRLBs were wrong in this case.
   - The CRLBs treat a linked parameter as constant if it is clipped to its own bound, and a warning shows which one. In the 31P brain examples, this happens to an outer line of an ATP multiplet if the spectrum is shifted by a few Hz. The CRLBs of the BATP and GATP frequencies were then too small.
-  - Links can contain spaces, parentheses, powers and more than one parameter, e.g. ``(ak_A + ak_B) / 2``. The fit failed when its CRLBs were calculated. Links with functions or conditions still fail, but now the error shows the link.
+  - Links that are set in Python with ``Parameter.expr`` can contain spaces, parentheses, powers and more than one parameter, e.g. ``(ak_A + ak_B) / 2``. The fit failed when its CRLBs were calculated. Links with functions or conditions still fail, but now the error shows the link. The links that a prior knowledge file can contain, such as ``BATP/2``, have not changed.
+  - ``CRLB(phase%)`` is relative to the phase in the table. It was relative to the phase before a negative amplitude was made positive, or before the phase was wrapped into its bounds.
+  - If lmfit gives no standard errors, the ``sd`` columns filled in from the CRLBs are correct for flipped peaks, and no longer negative for negative chemical shifts and phases.
+  - ``sd(deg)`` is no longer wrapped into the bounds of the phase, which changed it if it was larger than the bounds.
 
 Web interface
 ^^^^^^^^^^^^^

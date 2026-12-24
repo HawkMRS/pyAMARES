@@ -149,14 +149,18 @@ def Jac6(params, x, fid=None):
     g[g > 1] = 1.0
     g[g < 0] = 0.0
 
-    inputfids = multieq6(params, x, return_mat=True).T
+    # The derivative by the amplitude is the FID of amplitude 1; dividing by ak would fail for an amplitude of 0
+    unitfids = np.array(
+        [uninterleave(equation6(x, 1.0, *p[1:])) for p in np.reshape(poptall, (-1, 5))]
+    ).T
+    inputfids = unitfids * ak
     assert len(inputfids.shape) == 2
     pts, npeak = inputfids.shape
     x2 = np.tile(x, (npeak, 1)).T
 
     d_freq = inputfids * 2j * np.pi * x2
     d_damp = -1 * inputfids * x2 * (g * x2 - g + 1)
-    d_amp = inputfids * 1 / ak
+    d_amp = unitfids
     d_ph = inputfids * 1j
     d_g = -1 * dk * (x2 - 1) * x2 * inputfids
 
@@ -195,14 +199,18 @@ def Jac6c(params, x, fid=None):
     g[g > 1] = 1.0
     g[g < 0] = 0.0
 
-    inputfids = multieq6(params, x, return_mat=True).T
+    # The derivative by the amplitude is the FID of amplitude 1; dividing by ak would fail for an amplitude of 0
+    unitfids = np.array(
+        [uninterleave(equation6(x, 1.0, *p[1:])) for p in np.reshape(poptall, (-1, 5))]
+    ).T
+    inputfids = unitfids * ak
     assert len(inputfids.shape) == 2
     pts, npeak = inputfids.shape
     x2 = np.tile(x, (npeak, 1)).T
 
     d_freq = inputfids * 2j * np.pi * x2
     d_damp = -1 * inputfids * x2 * (g * x2 - g + 1)
-    d_amp = inputfids * 1 / ak
+    d_amp = unitfids
     d_ph = inputfids * 1j
 
     jacobian = np.zeros((pts, npeak * 4), dtype=complex)
