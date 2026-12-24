@@ -333,6 +333,32 @@ def set_vary_parameters(params, vary_parameter_list=[]):
     return params
 
 
+def _start_above_zero(params, fid):
+    """
+    Move free amplitudes that start practically at their lower bound, usually 0, slightly above it.
+
+    ``leastsq`` cannot move an amplitude that starts at e.g. 1e-12, because the small step for the numerical derivative
+    is lost in rounding. A peak that was fitted as 0 would then stay at 0 in all later fits that start from this
+    result, e.g. in a batch.
+
+    Args:
+        params (lmfit.Parameters): The initial parameters. They are not modified.
+        fid (numpy.ndarray): The FID to be fitted. Its largest magnitude is only used if all amplitudes are 0.
+
+    Returns:
+        lmfit.Parameters: A copy, in which these amplitudes are at least 1e-3 of the largest one above their bound.
+    """
+    params = params.copy()
+    amplitudes = [par for name, par in params.items() if name.startswith("ak_")]
+    largest = max((abs(par.value) for par in amplitudes), default=0)
+    margin = 1e-3 * (largest or np.max(np.abs(fid)))
+    for par in amplitudes:
+        if par.vary and par.value < par.min + margin < par.max:
+            par.value = par.min + margin
+    params.update_constraints()
+    return params
+
+
 def fitAMARES_kernel(
     fid_parameters,
     fitting_parameters,
@@ -346,18 +372,22 @@ def fitAMARES_kernel(
 
     Args:
         fid_parameters (argspace namespace): Contains FID data and associated parameters like time axis and ppm scale.
-        fitting_parameters (lmfit.Parameters): Parameters for the fitting process.
+        fitting_parameters (lmfit.Parameters): Parameters for the fitting process. Free amplitudes that start
+          at 0, or practically at 0, start slightly above it, so that ``leastsq`` can change them (new in 0.3.40).
         objective_func (function): The objective function to be minimized, should take at least the fitting parameters and additional data as arguments.
         method (str, optional): Minimization method used by lmfit.Minimizer. Defaults to 'least_squares'.
         fit_range (tuple or None, optional): The fitting range in ppm, e.g. ``(4.3, 0.2)``, converted to spectral
           indices with ``get_ppm_limit``. Uses full range if None. Requires an ``objective_func`` that accepts
           ``fit_range``; ``default_objective`` is replaced by ``objective_range`` automatically.
-        fit_kws (dict, optional): Options to pass to the lmfit.Minimizer
+        fit_kws (dict or str, optional): Options to pass to the lmfit.Minimizer, or ``"legacy"`` for the stopping rules
+          used before 0.3.40. See ``fitAMARES`` for details.
 
     Returns:
-        lmfit.MinimizerResult: Object containing the fitting results.
+        lmfit.MinimizerResult: Object containing the fitting results. If the fit stops at ``max_nfev``, these are
+        the best parameters found until then, and a warning is shown unless ``fit_kws="legacy"`` (new in 0.3.40).
     """
     timebefore = datetime.now()
+    fitting_parameters = _start_above_zero(fitting_parameters, fid_parameters.fid)
     if fit_range is None:
         min_obj = Minimizer(
             objective_func,
@@ -398,10 +428,42 @@ def fitAMARES_kernel(
             },
         )
 
-    if fit_kws is not None:
-        out_obj = min_obj.minimize(method=method, **fit_kws)
-    else:
-        out_obj = min_obj.minimize(method=method)
+    legacy = isinstance(fit_kws, str)
+    if legacy:
+        if fit_kws != "legacy":
+            raise ValueError(
+                f"fit_kws must be a dict, None or 'legacy', not {fit_kws!r}"
+            )
+        tol = np.sqrt(np.abs(np.max(fid_parameters.fid))) * 1e-6
+        fit_kws = {"max_nfev": 1000, "xtol": tol, "ftol": tol}
+    fit_kws = dict(fit_kws or {})
+    if method == "least_squares" and not legacy:
+        # The default gtol=1e-8 of scipy is an absolute gradient, so it stops the fit too early if the FID
+        # is small (max|fid| below about 1e-4). xtol and ftol do not depend on the units.
+        fit_kws.setdefault("gtol", None)
+    best = {"chisqr": np.inf}
+
+    def keep_best(params, nfev, residual, *args, **kws):
+        chisqr = np.sum(np.abs(residual) ** 2)
+        if chisqr < best["chisqr"]:
+            best.update(chisqr=chisqr, values=params.valuesdict())
+
+    min_obj.iter_cb = keep_best
+    out_obj = min_obj.minimize(method=method, **fit_kws)
+    if out_obj.aborted and "values" in best:
+        # At max_nfev, lmfit returns the last trial step instead of the best parameters. For leastsq, lmfit 1.3.4 reads
+        # it from memory that is already freed, and the first amplitude can become 0.
+        logger.log(
+            "DEBUG" if legacy else "WARNING",  # Not shown before 0.3.40
+            f"The fit stopped after {out_obj.nfev} function evaluations, before it converged. Increase max_nfev in fit_kws.",
+        )
+        for name, par in out_obj.params.items():
+            if par.vary:
+                par.value = best["values"][name]
+        out_obj.params.update_constraints()
+        out_obj.residual = objective_func(out_obj.params, **min_obj.userkws)
+        out_obj.chisqr = best["chisqr"]
+        out_obj.redchi = best["chisqr"] / max(1, out_obj.nfree)
     timeafter = datetime.now()
     logger.debug(
         f"Fitting with method={method} took {(timeafter - timebefore).total_seconds()} seconds"
@@ -432,7 +494,7 @@ def fitAMARES(
         fitting_parameters (lmfit.Parameters): The initial parameters for lmfitting
         objective_func (function): The objective function to be minimized during the fitting.
         method (str, optional): The method to be used for fitting. Defaults to 'least_squares'.
-        initialize_with_lm (bool, optional, default False, new in 0.3.9): If True, a Levenberg-Marquardt initializer (``least_sq``) is executed internally.
+        initialize_with_lm (bool, optional, default False, new in 0.3.10): If True, a Levenberg-Marquardt initializer (``least_sq``) is executed internally.
         fit_range (tuple or None, optional): The ppm range, e.g. ``(4.3, 0.2)``, in which the residual is minimized
           in the frequency domain. Order does not matter. Defaults to None (whole FID, time domain).
           With the default ``objective_func``, ``objective_range`` is used automatically; a custom
@@ -450,6 +512,19 @@ def fitAMARES(
             - ifphase_components (bool, optional): show each fitted component in the bottom panel in absorptive lineshape (fitted phase and deadtime phase removed). Defaults to False.
 
             If None, default parameters defined in fid_parameters.plotParameters are used.
+        fit_kws (dict or str, optional): When to stop the fit. The default changed in 0.3.40.
+
+            - None (default): **New in 0.3.40.** The tolerances ``xtol`` and ``ftol`` are 1e-8, and ``max_nfev``, the largest
+              number of function evaluations, is 200 * (number of free parameters + 1), but at least 1000. The absolute
+              tolerance ``gtol`` of ``least_squares`` is not used. The result does not depend on the units of the FID.
+            - ``"legacy"``: **New in 0.3.40.** The default rules before 0.3.40, to reproduce earlier results: ``xtol`` and
+              ``ftol`` are 1e-6 * sqrt(largest value of the FID), as in OXSA, and ``max_nfev`` is 1000. A fit can stop too
+              early if it is noisy, or if the values of the FID are very large or very small.
+            - dict: Your own options for the lmfit.Minimizer, as in earlier versions, e.g.
+              ``{"max_nfev": 5000, "xtol": 1e-8, "ftol": 1e-8}``. They replace all of the defaults above, so set all three.
+              ``least_squares`` only uses ``gtol`` if you set it, which is new in 0.3.40.
+
+            ``"legacy"`` only changes when the fit stops. The bug fixes of 0.3.40, e.g. of the CRLBs, are always used.
 
     Returns:
         If ``inplace=True``, the function returns the lmfit.MinimizerResult object while the input ``fid_parameters`` is modified in place.
@@ -470,11 +545,10 @@ def fitAMARES(
         fitting_parameters = deepcopy(fitting_parameters)
     # Generate toleration if fit_kws is None
     if fit_kws is None:
-        amp0 = np.abs(np.max(fid_parameters.fid))
-        tol = np.sqrt(amp0) * 1e-6
-        fit_kws = {"max_nfev": 1000, "xtol": tol, "ftol": tol}
-        # fit_kws = {'max_nfev':1000, 'xtol':tol, 'ftol':tol, 'gtol':tol}
-        logger.debug(f"Autogenerated tolerance is {tol:.3e}")
+        # xtol and ftol are relative, so they must not depend on the units of the FID.
+        # The evaluations for the numerical derivatives count too, about one per free parameter and iteration.
+        nvar = sum(p.vary for p in fitting_parameters.values())
+        fit_kws = {"max_nfev": max(1000, 200 * (nvar + 1)), "xtol": 1e-8, "ftol": 1e-8}
     if not initialize_with_lm:
         # The old API, without an initializer
         out_obj = fitAMARES_kernel(

@@ -12,6 +12,9 @@ LOG_FORMAT = "[AMARES | {level}] {message}"
 # dropping handlers the host application installed.
 _handler_id = None
 
+# The level that the user has chosen, or None
+_user_level = None
+
 
 def _skip_batch_info(record):
     # BATCH_INFO belongs in the rotating log file that
@@ -19,7 +22,7 @@ def _skip_batch_info(record):
     return record["level"].name != "BATCH_INFO"
 
 
-def set_log_level(level=DEFAULT_LOG_LEVEL):
+def set_log_level(level=None):
     """
     Set the console log level for pyAMARES.
 
@@ -31,13 +34,14 @@ def set_log_level(level=DEFAULT_LOG_LEVEL):
     Args:
         level (str, optional): The lowest level to show. One of "TRACE", "DEBUG",
           "INFO", "SUCCESS", "WARNING", "ERROR" or "CRITICAL", case-insensitive.
-          Defaults to "INFO".
+          Defaults to "INFO". The worker processes of ``run_parallel_fitting_with_progress``
+          use the same level, but "WARNING" by default (new in 0.3.40).
 
     Examples:
         >>> from pyAMARES.libs.logger import set_log_level
         >>> set_log_level("debug")  # show the per-fit diagnostics
     """
-    global _handler_id
+    global _handler_id, _user_level
 
     if _handler_id is None:
         try:
@@ -49,7 +53,22 @@ def set_log_level(level=DEFAULT_LOG_LEVEL):
 
     _handler_id = logger.add(
         sys.stdout,
-        level=level.upper(),
+        level=(level or DEFAULT_LOG_LEVEL).upper(),
         format=LOG_FORMAT,
         filter=_skip_batch_info,
     )
+    _user_level = level
+
+
+def set_worker_log_level(level):
+    """
+    Set the console log level in a worker process, which can start with the default level of a new import.
+
+    Args:
+        level (str or None): The level chosen by the user in the main process. None means "WARNING", because the
+          messages of each fit would be repeated for every FID of a batch.
+    """
+    try:
+        set_log_level(level or "WARNING")
+    except ValueError:
+        pass  # The application has removed the handler of pyAMARES, so nothing is shown

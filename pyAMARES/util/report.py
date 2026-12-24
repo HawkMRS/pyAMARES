@@ -26,6 +26,8 @@ def get_min_max_deg(resulttable):
     phitable = resulttable[resulttable.name.str.startswith("phi")]
     min_deg = np.rad2deg(phitable["min"].min())
     max_deg = np.rad2deg(phitable["max"].max())
+    if not (np.isfinite(min_deg) and np.isfinite(max_deg)):  # No phase bounds
+        return -180.0, 180.0
     return min_deg, max_deg
 
 
@@ -239,9 +241,14 @@ def report_amares(outparams, fid_parameters, verbose=False):
         "g_CRLB(%)",
     ]
     val_columns = ["amplitude", "chem shift", "lw", "phase", "g_value"]
+    missing = [col for col in sd_columns if result[col].isnull().all()]
+    if missing:
+        which = "" if missing == sd_columns else f" for {', '.join(missing)}"
+        logger.info(
+            f"lmfit gave no standard errors{which}, so the CRLBs are used instead."
+        )
     for col, crlb_col, val_col in zip(sd_columns, crlb_columns, val_columns):
-        if result[col].isnull().all():
-            logger.info(f"{col} is all None, use crlb instead!")
+        if col in missing:
             if col == "phase_sd":
                 result[col] = phase_crlb
             else:

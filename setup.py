@@ -86,6 +86,7 @@ install_requires = [
     "sympy",
     "nmrglue",
     "xlrd",
+    "openpyxl",  # pandas needs it to read .xlsx prior knowledge
     "loguru",  # New dependency added in version 0.3.34 for improved logging
     "jinja2",
     "tqdm",

@@ -212,7 +212,7 @@ def HSVDinitializer(
     fid_parameters,
     fitting_parameters=None,
     num_of_component=12,
-    lw_threshold=500,
+    lw_threshold=160,
     verbose=False,
     preview=False,
 ):
@@ -223,8 +223,11 @@ def HSVDinitializer(
         fid_parameters (argspace.Namespace): An object containing FID, dwell time, time axis, ppm, MHz, g_global, Hz, and xlim_Hz attributes.
         fitting_parameters (lmfit.Parameters): Parameters for fitting, if any.
         num_of_component (int): Number of components to decompose the FID into.
-        lw_threshold (float): Linewidth threshold for filtering out broad components.
-        verbose (bool): If True, prints additional information during processing.
+        lw_threshold (float): Linewidth threshold in Hz for filtering out broad components. Defaults to 160 Hz.
+          Changed in 0.3.40: it was compared with the damping factor (pi * linewidth) before, so the old default
+          of 500 was a linewidth of 159 Hz. Divide the values used with older versions by pi.
+        verbose (bool): If True, prints additional information during processing, including a warning that lists
+          the components dropped by ``lw_threshold`` (new in 0.3.40).
         preview (bool): If True, displays a preview of the fitted components.
 
     Returns:
@@ -263,7 +266,14 @@ def HSVDinitializer(
     p_pd.columns = ["ak", "freq", "dk", "phi", "g"]
     if verbose:
         logger.debug(f"Filtering peaks with linewidth broader than {lw_threshold} Hz")
-    p_pd = p_pd[p_pd["dk"] < lw_threshold]  # filter out too broadened peaks
+    linewidth = p_pd["dk"] / np.pi
+    too_broad = linewidth[~(linewidth < lw_threshold)]
+    if verbose and len(too_broad) > 0:
+        dropped = ", ".join(f"{i + 1} ({lw:.1f} Hz)" for i, lw in too_broad.items())
+        logger.warning(
+            f"HSVD components dropped by lw_threshold={lw_threshold} Hz: {dropped}"
+        )
+    p_pd = p_pd[linewidth < lw_threshold]  # filter out too broadened peaks
     p_pd["g"] = (
         fid_parameters.g_global
     )  # pass g_global to the new constructed HSVD multieq6 parameters
@@ -272,9 +282,7 @@ def HSVDinitializer(
     if fitting_parameters is None:
         # Initialize parameters when there is no prior knowledge
         temp_to_unfold = assign_hsvd_peaks(p_pd, None)
-        print("temp_to_unfold before uniquify:", temp_to_unfold)
         temp_to_unfold = uniquify_dataframe(temp_to_unfold)
-        print("temp_to_unfold after uniquify:", temp_to_unfold)
         allpara_hsvd = hsvd_initialize_parameters(
             temp_to_unfold.dropna(subset=["name"]),
             None,

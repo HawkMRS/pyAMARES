@@ -2,19 +2,26 @@
 import contextlib
 import csv
 import io
+import multiprocessing
 import os
 import re
+import subprocess
+import sys
 
+import lmfit
 import numpy as np
 import pandas as pd
 import pytest
+from loguru import logger
 
 import pyAMARES
-from pyAMARES.kernel.fid import simulate_fid
+from pyAMARES.kernel.fid import multieq6, simulate_fid, uninterleave
 from pyAMARES.kernel.PriorKnowledge import evaluate_expression_with_units
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 PK = os.path.join(CURRENT_DIR, "singlet.csv")
+FID_31P = os.path.join(CURRENT_DIR, "fid.txt")
+PK_31P = os.path.join(CURRENT_DIR, "example_human_brain_31P_7T.csv")
 MHZ, SW = 120.0, 1250.0
 # At sw=1250 Hz, np.arange(0, dwelltime * 242, dwelltime) returns 243 points
 FID_LEN = 242
@@ -386,3 +393,364 @@ def test_phase_sd_larger_than_phase_bounds(fid):
         result.fittedParams[f"phi_{peak}"].stderr = 0.5
     quiet(report_amares, result.fittedParams, result)
     np.testing.assert_allclose(result.result_multiplets["sd(deg)"], np.rad2deg(0.5))
+
+
+@contextlib.contextmanager
+def captured_warnings():
+    messages = []
+    handler = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        yield messages
+    finally:
+        logger.remove(handler)
+
+
+def init_31p(scale=1.0):
+    """The 31P brain example in other units"""
+    return quiet(
+        pyAMARES.initialize_FID,
+        fid=pyAMARES.readmrs(FID_31P) * scale,
+        priorknowledgefile=PK_31P,
+        MHz=120.0,
+        sw=10000,
+        deadtime=300e-6,
+        scale_amplitude=scale,
+    )
+
+
+STEPS = dict(truncate_initial_points=2, flip_axis=True, carrier=1.0, normalize_fid=True)
+
+
+def test_preprocess_fid_repeats_initialize_fid(fid):
+    from pyAMARES.kernel.PriorKnowledge import preprocess_fid
+
+    shared = init(fid, **STEPS)
+    np.testing.assert_allclose(preprocess_fid(fid, shared), shared.fid)
+    # Normalized by the same number, so that the amplitudes can be compared
+    np.testing.assert_allclose(preprocess_fid(fid / 2, shared), shared.fid / 2)
+
+
+def test_batch_fit_of_raw_fids(fid, tmp_path):
+    """The batch fit ignored the carrier, without a warning."""
+    time = np.arange(FID_LEN) / SW
+    raw = fid * np.exp(-2j * np.pi * 1.0 * MHZ * time)  # Centered at 1 ppm
+    fids = np.array([raw, raw / 2])
+    shared = init(raw, carrier=1.0)
+
+    def batch(fids, **kwargs):
+        with captured_warnings() as messages:
+            tables = quiet(
+                pyAMARES.run_parallel_fitting_with_progress,
+                fids,
+                FIDobj_shared=shared,
+                initial_params=shared.initialParams,
+                num_workers=2,
+                logfilename=str(tmp_path / "batch.log"),
+                notebook=False,
+                **kwargs,
+            )
+        return tables, any("preprocess=False" in message for message in messages)
+
+    tables, warned = batch(fids, preprocess=True)
+    assert not warned
+    for raw_fid, table in zip(fids, tables):
+        single = fit(init(raw_fid, carrier=1.0), method="leastsq").result_multiplets
+        for column in ("amplitude", "chem shift(ppm)", "CRLB(%)"):
+            np.testing.assert_allclose(table[column], single[column], rtol=1e-3)
+
+    assert batch(fids)[1]
+    with pytest.raises(ValueError, match="points"):
+        batch(fids[:, :-1])
+    with pytest.raises(ValueError, match="raw FID has"):
+        batch(fids[:, :-1], preprocess=True)
+
+
+def test_leastsq_stopped_at_max_nfev():
+    """lmfit returned its last trial step, sometimes with a first amplitude of 0."""
+    fid_parameters = init_31p()
+    start = np.sum(np.abs(fid_parameters.fidini - fid_parameters.fid) ** 2)
+    with captured_warnings() as messages:
+        result = fit(fid_parameters, method="leastsq", fit_kws={"max_nfev": 300})
+    assert any("before it converged" in message for message in messages)
+    assert result.out_obj.aborted
+    residual = np.sum(np.abs(result.fitted_fid - result.fid) ** 2)
+    assert residual <= start
+    assert residual == pytest.approx(result.out_obj.chisqr)
+
+
+@pytest.mark.parametrize("method", ["leastsq", "least_squares"])
+@pytest.mark.parametrize("start", [0, 7.5e-13])
+def test_amplitude_starting_at_zero(fid, method, start):
+    """A peak that was fitted as 0 stayed at 0 in all fits that started from this result."""
+    reference = fit(init(fid), method=method)
+    params = reference.fittedParams.copy()
+    params["ak_Peak_B"].value = start
+    result = fit(init(fid), params, method=method).result_multiplets
+    np.testing.assert_allclose(
+        result["amplitude"], reference.result_multiplets["amplitude"], rtol=1e-3
+    )
+    assert params["ak_Peak_B"].value == start  # The input is not modified
+
+
+def test_start_above_zero():
+    from pyAMARES.kernel.lmfit import _start_above_zero
+
+    def start(fid=np.ones(4), **amplitudes):
+        params = lmfit.Parameters()
+        for name, kws in amplitudes.items():
+            params.add(f"ak_{name}", **kws)
+        moved = _start_above_zero(params, fid)
+        return [moved[f"ak_{name}"].value for name in amplitudes]
+
+    zero, large = dict(value=0, min=0), dict(value=2, min=0)
+    assert start(A=large, B=zero) == [2, 2e-3]
+    assert start(A=large, B=dict(value=0.01, min=0)) == [2, 0.01]
+    assert start(A=large, B=dict(zero, vary=False)) == [2, 0]  # Switched off
+    assert start(A=large, B=dict(value=-1)) == [2, -1]  # No bounds
+    assert start(A=large, B=dict(zero, max=1e-4)) == [2, 0]  # No room
+    assert start(A=zero, B=dict(expr="ak_A / 2"), fid=np.full(4, 5j)) == [5e-3, 2.5e-3]
+
+
+@pytest.mark.parametrize("method", ["leastsq", "least_squares"])
+def test_legacy_stopping_rules(monkeypatch, method):
+    """fit_kws="legacy" uses the default rules before 0.3.40, so that earlier results can be reproduced."""
+    used, minimize = [], lmfit.Minimizer.minimize
+
+    def spy(self, method, **kws):
+        used.append((method, kws))
+        return minimize(self, method=method, **kws)
+
+    monkeypatch.setattr(lmfit.Minimizer, "minimize", spy)
+    shared = init_31p()
+    fit(shared, method=method, initialize_with_lm=True, fit_kws="legacy")
+    tol = 1e-6 * np.sqrt(np.abs(np.max(shared.fid)))
+    rules = {"max_nfev": 1000, "xtol": tol, "ftol": tol}
+    assert used == [("leastsq", rules), (method, rules)]
+    with pytest.raises(ValueError, match="'legacy'"):
+        fit(shared, fit_kws="old")
+
+
+def test_batch_fit_kws(tmp_path):
+    """A batch uses the legacy rules by default. Other rules could not be set."""
+
+    def batch(scale=1.0, **kwargs):
+        shared = init_31p(scale)
+        with captured_warnings() as messages:
+            table = quiet(
+                pyAMARES.run_parallel_fitting_with_progress,
+                np.array([shared.fid]),
+                FIDobj_shared=shared,
+                initial_params=shared.initialParams,
+                num_workers=1,
+                logfilename=str(tmp_path / "batch.log"),
+                notebook=False,
+                **kwargs,
+            )[0]
+        return table["amplitude"], "".join(messages)
+
+    stopped, units = "1 of 1 fits stopped", "Normalize the FIDs"
+    for kwargs, rules in (
+        ({}, "legacy"),
+        ({"fit_kws": None}, None),
+        ({"fit_kws": {"max_nfev": 100}}, {"max_nfev": 100}),
+    ):
+        amplitude, messages = batch(**kwargs)
+        single = fit(init_31p(), method="leastsq", fit_kws=rules).result_multiplets
+        np.testing.assert_allclose(amplitude, single["amplitude"])
+        assert (stopped in messages) == isinstance(rules, dict)
+        assert units not in messages
+    assert units in batch(1e6)[1]
+    assert units not in batch(1e6, fit_kws=None)[1]
+
+
+BATCH_SCRIPT = """
+import multiprocessing
+import sys
+
+import numpy as np
+
+import pyAMARES
+from pyAMARES.libs.logger import set_log_level
+
+if __name__ == "__main__":
+    start, level, pk, log = sys.argv[1:]
+    multiprocessing.set_start_method(start)
+    if level != "default":
+        set_log_level(level)
+    shared = pyAMARES.initialize_FID(None, priorknowledgefile=pk, MHz=120, sw=1250)
+    noise = np.random.default_rng(0).normal(size=(2, len(shared.fid))) + 0j
+    pyAMARES.run_parallel_fitting_with_progress(
+        noise, shared, shared.initialParams, num_workers=2, logfilename=log,
+        notebook=False, fit_kws={"max_nfev": 20},
+    )
+"""
+
+
+@pytest.mark.parametrize("start", ["fork", "spawn"])
+@pytest.mark.parametrize(
+    "level, info, warning", [("default", 0, 2), ("info", 2, 2), ("ERROR", 0, 0)]
+)
+def test_log_level_of_the_workers(tmp_path, start, level, info, warning):
+    """The workers printed INFO messages for each FID. With spawn, they ignored set_log_level."""
+    if start not in multiprocessing.get_all_start_methods():
+        pytest.skip(f"no {start} on this system")
+    script = tmp_path / "batch.py"
+    script.write_text(BATCH_SCRIPT)
+    arguments = [start, level, PK, str(tmp_path / "batch.log")]
+    output = subprocess.run(
+        [sys.executable, str(script), *arguments],
+        env={**os.environ, "PYTHONPATH": os.path.dirname(CURRENT_DIR)},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert output.count("lmfit gave no standard errors, so") == info
+    assert output.count("before it converged") == warning
+
+
+def test_fit_does_not_depend_on_units():
+    """The tolerance and the CRLBs depended on the units of the FID."""
+    reference = fit(init_31p()).result_multiplets
+    for scale in (1e-6, 1e6):
+        table = fit(init_31p(scale)).result_multiplets
+        np.testing.assert_allclose(
+            table["amplitude"] / scale, reference["amplitude"], rtol=1e-3
+        )
+        np.testing.assert_allclose(table["CRLB(%)"], reference["CRLB(%)"], rtol=1e-3)
+
+
+@pytest.mark.parametrize("seed", [2, 7])
+def test_fit_of_small_values_converges(seed):
+    """With a tolerance of 1e-6, the fit stopped far away from the best parameters."""
+    scale, noise_sd = 1e-4, 0.2
+    truth = init_31p()
+    params, time = truth.initialParams, truth.timeaxis
+    rng = np.random.default_rng([seed, 20])
+    for name, par in params.items():  # Not at the starting values, but in the bounds
+        if not par.vary:
+            continue
+        if name.startswith("ak"):
+            par.value *= rng.uniform(0.7, 1.4)
+        elif name.startswith("phi"):
+            par.value = rng.uniform(-0.4, 0.4)
+        else:
+            par.value = par.min + (par.max - par.min) * rng.uniform(0.2, 0.8)
+    noise = rng.normal(0, noise_sd, len(time)) + 1j * rng.normal(0, noise_sd, len(time))
+    fid_parameters = init_31p(scale)
+    fid_parameters.fid = (uninterleave(multieq6(params, time)) + noise) * scale
+    result = fit(fid_parameters, method="least_squares")
+    # The best fit cannot be worse than the true parameters
+    residual = np.sum(np.abs(result.fitted_fid - result.fid) ** 2)
+    assert residual < np.sum(np.abs(noise * scale) ** 2)
+
+
+@pytest.mark.parametrize("method", ["leastsq", "least_squares"])
+def test_peak_switched_off(method):
+    """A peak with a fixed amplitude of 0 raised a LinAlgError."""
+    params = init(None).initialParams
+    params["ak_Peak_B"].set(value=0, vary=False)
+    result = fit(init(make_fid(params)), params=params, method=method)
+    # The FID has no information about the frequency, linewidth and phase of Peak_B
+    assert np.isnan(result.crlb[[6, 7, 8]]).all()
+    assert np.isfinite(result.crlb[:4]).all() and (result.crlb[:4] > 0).all()
+    assert result.result_multiplets["amplitude"]["Peak_B"] == 0
+
+
+@pytest.mark.parametrize(
+    "link, offset",
+    [
+        ("BATP2+0.1ppm", 12),
+        ("BATP2-0.1ppm", -12),
+        ("BATP2 + 15 Hz", 15),
+        ("BATP2-15Hz", -15),
+    ],
+)
+def test_links_with_an_offset(tmp_path, link, offset):
+    """The plus sign was lost, and digits in a peak name were taken as the offset."""
+    with open(PK, newline="") as f:
+        rows = list(csv.reader(f))
+    rows[1][1:3] = ["BATP2", "Other"]
+    next(row for row in rows if row[0] == "chemicalshift")[2] = link
+    path = str(tmp_path / "pk.csv")
+    with open(path, "w", newline="") as f:
+        csv.writer(f).writerows(rows)
+    params = quiet(
+        pyAMARES.initialize_FID, fid=None, priorknowledgefile=path, MHz=MHZ, sw=SW
+    ).initialParams
+    assert params["freq_Other"].expr is not None
+    assert params["freq_Other"].value == pytest.approx(5 * MHZ + offset)
+
+
+def test_xlsx_prior_knowledge(tmp_path):
+    """openpyxl was not a dependency."""
+    import openpyxl
+
+    workbook = openpyxl.Workbook()
+    with open(PK, newline="") as f:
+        for row in csv.reader(f):
+            workbook.active.append(row)
+    path = str(tmp_path / "pk.xlsx")
+    workbook.save(path)
+    params = quiet(
+        pyAMARES.initialize_FID, fid=None, priorknowledgefile=path, MHz=MHZ, sw=SW
+    ).initialParams
+    assert params.valuesdict() == init(None).initialParams.valuesdict()
+
+
+def test_normalize_fid_keeps_the_phase(fid):
+    """The FID was divided by its complex np.max."""
+    normalized = init(fid * 1j, normalize_fid=True).fid
+    assert np.max(np.abs(normalized)) == pytest.approx(1)
+    np.testing.assert_allclose(normalized, fid * 1j / np.max(np.abs(fid)))
+
+
+def test_hsvd_threshold_is_a_linewidth():
+    """lw_threshold was compared with the damping factor, i.e. pi * linewidth."""
+    params = init(None).initialParams
+    params["dk_Peak_A"].value = 60 * np.pi
+    params["dk_Peak_B"].value = 130 * np.pi
+    with captured_warnings() as messages:
+        kept = quiet(
+            pyAMARES.HSVDinitializer,
+            init(make_fid(params)),
+            num_of_component=2,
+            lw_threshold=100,
+        )
+    widths = [kept[name].value / np.pi for name in kept if name.startswith("dk")]
+    np.testing.assert_allclose(widths, [60], rtol=0.2)
+    assert not any("lw_threshold" in message for message in messages)  # Only if verbose
+
+
+def test_command_line_without_output(tmp_path, monkeypatch):
+    """amaresFit without -o crashed after the fit; --truncate_initial_points was ignored."""
+    import matplotlib.pyplot as plt
+
+    from pyAMARES.script import amaresfit
+
+    plt.switch_backend("Agg")
+    monkeypatch.chdir(tmp_path)
+    arguments = ["amaresFit", "-f", FID_31P, "-p", PK_31P, "--deadtime", "300e-6"]
+    arguments += ["--method", "leastsq", "--truncate_initial_points", "2"]
+    monkeypatch.setattr("sys.argv", arguments)
+    lengths = []
+    plot = pyAMARES.plotAMARES
+
+    def spy(fid_parameters, **kwargs):
+        lengths.append(len(fid_parameters.fid))
+        return plot(fid_parameters=fid_parameters, **kwargs)
+
+    monkeypatch.setattr(pyAMARES, "plotAMARES", spy)
+    quiet(amaresfit.main)
+    plt.close("all")
+    for extension in ("csv", "html", "svg"):
+        assert (tmp_path / f"fid_amares.{extension}").exists()
+    assert lengths == [len(pyAMARES.readmrs(FID_31P)) - 2]
+
+
+def test_phase_without_bounds(fid):
+    """phase(deg) was NaN if no peak had finite phase bounds."""
+    fid_parameters = init(fid)
+    for peak in ("Peak_A", "Peak_B"):
+        fid_parameters.initialParams[f"phi_{peak}"].set(min=-np.inf, max=np.inf)
+    phase = fit(fid_parameters, method="leastsq").result_multiplets["phase(deg)"]
+    assert phase.between(-180, 180).all()

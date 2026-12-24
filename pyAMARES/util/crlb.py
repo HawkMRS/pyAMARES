@@ -28,6 +28,7 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
 
     Returns:
         numpy.ndarray or boolean: The square root of the diagonal elements of the CRB covariance matrix, indicating the lower bound on the standard deviation of the parameter estimates.
+          They are NaN for parameters that have no effect on the FID, e.g. the phase of a peak whose amplitude is 0.
           If ``cond`` is True, a boolean indicating if the Fisher information matrix is ill-conditioned.
 
     References:
@@ -50,6 +51,19 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
         Fisher = np.real(P.T @ Dmat @ P) / variance
     if verbose:
         logger.debug(f"Fisher.shape={Fisher.shape} P.shape={P.shape}")
+    # The FID has no information about free parameters without any effect on it, e.g. the phase of a peak
+    # whose amplitude is 0. Leave them out, because pinv would give them a CRLB of 0, i.e. a perfect precision.
+    no_effect = np.diag(Fisher) == 0
+    unknown = (P[:, no_effect] != 0).any(axis=1)
+    if no_effect.all():
+        return False if cond else np.where(unknown, np.nan, 0.0)
+    Fisher = Fisher[np.ix_(~no_effect, ~no_effect)]
+    P = P[:, ~no_effect]
+    # Scale the free parameters to a unit diagonal. The Fisher matrix mixes units (amplitude, Hz, rad), so its
+    # condition number, and what pinv and lstsq cut off, would otherwise depend on the units of the FID.
+    scale = np.sqrt(np.diag(Fisher))
+    Fisher = Fisher / np.outer(scale, scale)
+    P = P / scale
     condition_number = np.linalg.cond(Fisher)
     if condition_number > condthreshold:
         logger.warning(
@@ -72,12 +86,7 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
         CRBcov[CRBcov < 0] = 0.0
 
     if cond:
-        if np.linalg.cond(Fisher) > condthreshold:
-            return True
-        else:
-            return False
-    if np.max(np.diag(CRBcov)) < 1e-5:
-        logger.warning("Ill conditioned matrix! CRLB not reliable!")
+        return bool(condition_number > condthreshold)
     if verbose:
         msg = ["\n    Debug Information:"]
         msg.append("----------------")
@@ -87,7 +96,7 @@ def calculateCRB(D, variance, P=None, verbose=False, condthreshold=1e11, cond=Fa
         msg.append(f"Max mDTD: {np.max(Dmat):.2e}")
         msg_string = "\n    ".join(msg)
         logger.debug(msg_string)
-    return np.sqrt(np.diag(CRBcov))
+    return np.where(unknown, np.nan, np.sqrt(np.diag(CRBcov)))
 
 
 def evaluateCRB(outparams, opts, P=None, Jacfunc=Jac6, verbose=False):
