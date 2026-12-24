@@ -8,7 +8,13 @@ import scipy
 from lmfit import Parameters
 from loguru import logger
 
-from ..kernel.fid import Compare_to_OXSA, equation6, interleavefid, uninterleave
+from ..kernel.fid import (
+    Compare_to_OXSA,
+    check_fir_filters,
+    equation6,
+    interleavefid,
+    uninterleave,
+)
 from ..kernel.lmfit import parameters_to_dataframe
 from ..libs import hlsvd
 from ..libs.hlsvd import create_hlsvd_fids
@@ -273,7 +279,19 @@ def HSVDinitializer(
         logger.warning(
             f"HSVD components dropped by lw_threshold={lw_threshold} Hz: {dropped}"
         )
-    p_pd = p_pd[linewidth < lw_threshold]  # filter out too broadened peaks
+    p_pd = p_pd[linewidth < lw_threshold].copy()  # filter out too broadened peaks
+    for fir_h, ppm_range in check_fir_filters(fid_parameters) or ():
+        # The components are those of the filtered FID. Calculate the amplitude and phase before the filter,
+        # because fitAMARES applies the filter to the model. Outside the range, there is only what the filter left.
+        shift = p_pd["freq"] / fid_parameters.MHz
+        inside = shift.between(min(ppm_range), max(ppm_range))
+        delays = np.arange(len(fir_h)) * fid_parameters.dwelltime
+        for i in p_pd.index[inside]:
+            exponent = 2j * np.pi * p_pd.at[i, "freq"] - p_pd.at[i, "dk"]
+            gain = np.sum(fir_h * np.exp(exponent * delays))
+            p_pd.at[i, "ak"] /= np.abs(gain)
+            phase = p_pd.at[i, "phi"] - np.angle(gain)
+            p_pd.at[i, "phi"] = np.angle(np.exp(1j * phase))
     p_pd["g"] = (
         fid_parameters.g_global
     )  # pass g_global to the new constructed HSVD multieq6 parameters

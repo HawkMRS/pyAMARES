@@ -6,6 +6,8 @@ import numpy as np
 import scipy
 from scipy.signal import firls, freqz, lfilter
 
+from ..kernel.fid import apply_fir_filters, frequency_axis
+
 
 def fircls1(M, wc, ri, sup):
     """
@@ -172,6 +174,7 @@ def MPFIR(
     carrier=0,
     ifplot=False,
     xlim=None,
+    return_filter=False,
 ):
     """
     Filter out a specific region of the spectrum using the maximum-phase FIR filter (Ref 1)
@@ -191,9 +194,15 @@ def MPFIR(
           raw water-centered 1H FID). Use 0 for an FID already shifted by ``initialize_FID``. Defaults to 0.
         ifplot (bool, optional): If True, plots the input and filtered FID signals. Defaults to False.
         xlim (tuple, optional): The x-axis limits for the plot. Defaults to None.
+        return_filter (bool, optional): If True, the coefficients of the filter are returned, too (new in 0.3.41).
+          Defaults to False.
 
     Returns:
-        The filtered FID signal.
+        The filtered FID signal, or a tuple of it and the filter coefficients if ``return_filter`` is True.
+
+    Note:
+        The filter changes the amplitude and the phase of each peak. ``fitAMARES`` only corrects for this if the FID
+        object is from ``filter_fid_by_ppm``.
 
     References:
         1. T. Sundin et al, JMR, 139(2):189-204, 1999.
@@ -207,14 +216,10 @@ def MPFIR(
     wl = xmin * 2 * step
     wh = xmax * 2 * step
     fir_h = pbfirnew(wl, wh, signal, rippass, M)
-    signal = lfilter(np.flip(fir_h), 1, signal)
-    signal = np.concatenate([signal[len(fir_h) - 1 :], np.zeros(len(fir_h) - 1)])
+    signal = apply_fir_filters(signal, [(fir_h, ppm_range)])
     if ifplot:
         sw = 1.0 / dwelltime  # Hz
-        ppm = (
-            np.linspace(-sw / np.abs(MHz) / 2, sw / np.abs(MHz) / 2, len(signal))
-            + carrier
-        )
+        ppm = frequency_axis(len(signal), sw) / np.abs(MHz) + carrier
         plt.plot(ppm, np.abs(ng.proc_base.fft(fid)), "r-", alpha=0.6, label="input fid")
         plt.plot(ppm, np.abs(ng.proc_base.fft(signal)), alpha=0.6, label="filtered fid")
         plt.axvspan(
@@ -229,6 +234,8 @@ def MPFIR(
         if xlim is not None:
             plt.xlim(xlim)
         plt.show()
+    if return_filter:
+        return signal, fir_h
     return signal
 
 
@@ -239,6 +246,11 @@ def filter_fid_by_ppm(opts, fit_ppm, ifplot=False, rippass=0.01, M=50):
     This function takes an 'opts' object containing FID signal parameters,
     applies a Minimum Phase Finite Impulse Response (MPFIR) filter to the FID signal
     based on the specified ppm range, and returns a modified 'opts' object with the filtered FID.
+
+    The filter changes the amplitude and the phase of each peak. **New in 0.3.41:** the filter is kept in
+    ``opts.fir_filters``, and ``fitAMARES`` applies it to the model, too, so the results are those of the peaks before
+    the filter. In earlier versions, the amplitudes and phases were wrong, in particular if the phases of the peaks
+    were linked. ``run_parallel_fitting_with_progress(..., preprocess=True)`` applies the filter to each FID.
 
     Args:
         opts (Namespace): An object containing FID signal parameters, including the FID signal, dwell time,
@@ -251,10 +263,10 @@ def filter_fid_by_ppm(opts, fit_ppm, ifplot=False, rippass=0.01, M=50):
         M (int, optional): The number of coefficients for the MPFIR filter. Defaults to 50.
 
     Returns:
-        Namespace: A modified copy of 'opts' with the filtered FID signal.
+        Namespace: A modified copy of 'opts' with the filtered FID signal and the filter.
     """
     opts2 = deepcopy(opts)
-    filtered_fid = MPFIR(
+    opts2.fid, fir_h = MPFIR(
         opts2.fid,
         opts2.dwelltime,
         opts2.MHz,
@@ -264,6 +276,7 @@ def filter_fid_by_ppm(opts, fit_ppm, ifplot=False, rippass=0.01, M=50):
         carrier=0,  # opts.fid is already shifted by opts.carrier in initialize_FID
         ifplot=ifplot,
         xlim=opts.xlim,
+        return_filter=True,
     )
-    opts2.fid = filtered_fid
+    opts2.fir_filters = [*(getattr(opts, "fir_filters", None) or []), (fir_h, fit_ppm)]
     return opts2

@@ -1,18 +1,21 @@
 import nmrglue as ng
 import numpy as np
 
-from .fid import interleavefid, multieq6, uninterleave
+from .fid import apply_fir_filters, interleavefid, multieq6, uninterleave
 
 
-def default_objective(params, x, fid):
+def default_objective(params, x, fid, fir_filters=None):
     fittedspec = multieq6(params, x)
+    if fir_filters:  # The same filters as in the fid, from filter_fid_by_ppm
+        fittedspec = interleavefid(
+            apply_fir_filters(uninterleave(fittedspec), fir_filters)
+        )
     residual = interleavefid(fid) - fittedspec
     return residual
 
 
-def objective_range(params, x, fid, fit_range=None):
-    fittedspec = multieq6(params, x)
-    residual = interleavefid(fid) - fittedspec
+def objective_range(params, x, fid, fit_range=None, fir_filters=None):
+    residual = default_objective(params, x, fid, fir_filters=fir_filters)
     if fit_range is None:
         return residual
     else:

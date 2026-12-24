@@ -108,6 +108,7 @@ def plot_fit(
             sw=plotParameters.sw,
             lb=plotParameters.lb,
             ifphase=plotParameters.ifphase,
+            phase_ref=fid_fit,  # Otherwise the noise changes the phase, and the residual is wrong
         )
         spec_fit = process_fid(
             fid_fit,

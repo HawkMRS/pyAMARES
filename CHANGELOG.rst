@@ -1,6 +1,29 @@
 Latest Changes
 --------------
 
+v0.3.41dev
+~~~~~~~~~~
+
+**Changed**
+  - Explained ``delta_phase`` of ``initialize_FID`` in its docstring, in ``simple_tutorial.ipynb`` and in the help of ``amaresFit``. Some GE 7T scanners may need it, because the phase of their FIDs is arbitrary and can change from scan to scan. A commented-out cell in the tutorial estimates and corrects the phase. The function itself has not changed.
+  - Updated ``demo_batch.ipynb``. It uses the first FID to optimize the initial parameters of the batch, as described; it was the second FID. The plot of the fitting result also shows each peak in phase, with ``plotParameters.ifphase_components = True``.
+
+**Fixed**
+  - **The amplitudes and phases are correct after** ``filter_fid_by_ppm``. The filter changes both, differently for each peak, but the model of the fit did not include it. In all earlier versions, for example, two peaks with amplitudes of 1 and 0.5 and a phase of 0 could be fitted as 0.78 and 0.45 with phases of 0 and -130 degrees, or as 0.69 and 0 if their phases were linked. ``fitAMARES`` now applies the same filter to the model, and fits only the ppm range of the filter. **Please repeat earlier fits that used** ``filter_fid_by_ppm``. Other fits are not affected.
+
+    - ``HSVDinitializer`` corrects its amplitudes and phases for the filter, too, and ``run_parallel_fitting_with_progress(..., preprocess=True)`` applies it to each FID.
+    - Your own ``objective_func`` needs a ``fir_filters`` argument after ``filter_fid_by_ppm``, or a ``TypeError`` is raised. To reproduce an earlier result, set ``fir_filters`` of the filtered FID object to ``None``.
+    - The ``SNR`` column still uses the noise of the filtered FID, so it is higher than without the filter.
+
+  - The CRLBs with ``fit_range``, and after ``filter_fid_by_ppm``, use only the signal and the noise in the fitted range. They used the whole FID, so with ``fit_range`` all other signal was counted as noise, e.g. 12.7% instead of 1.0% next to residual water. After the filter, they were too small, because the filter also removes noise.
+  - ``fit_range`` selects the right part of the spectrum. The ``ppm`` and ``Hz`` axes were up to one point off, and the last point of the range was left out. Fits of narrow ranges can change by a few percent. The axes of the plots are corrected, too. Fits of the whole FID are not affected.
+  - The ``CRLB(%)`` of a multiplet in ``result_sum``, ``styled_df`` and ``simple_df`` is that of its summed amplitude. It was that of the first line, which is only the same if the amplitudes of all lines are linked with fixed ratios, as in the 31P examples. For two lines that are 10 Hz apart and fitted freely, for example, it was 3.1% instead of 0.6%. The summed ``sd`` is still the sum of the lines, i.e. an upper limit if they are not linked.
+  - Links can start with a number, e.g. ``0.3*Cr``. They raised a ``SyntaxError`` without any text. A value with a unit, e.g. ``4.7ppm``, raises an error that explains the problem.
+  - ``run_parallel_fitting_with_progress`` no longer warns ``There is no styled_df!``, and the warning about fits that did not converge no longer suggests ``fit_kws=None`` if this is already used.
+  - ``simple_df`` is available after a fit with parameters from ``HSVDinitializer``. It was ``None``, or it had the values of an earlier fit if the FID object had been fitted with prior knowledge before. In this case, ``result_sum`` and ``metabolites`` were also from the earlier fit, and are now removed. ``result_multiplets`` and ``styled_df`` were correct.
+  - The residual in the top panel of ``plotAMARES`` is correct with ``plotParameters.ifphase = True``. The original and the fitted spectrum were phased separately, so noise could give them different phases, and the plot showed a large residual even for a good fit. Both now use the phase of the fitted FID. Only the figure was affected.
+  - ``calculateCRB`` and ``evaluateCRB`` no longer raise an ``AttributeError`` with ``verbose=True`` and without a prior knowledge matrix ``P``.
+
 v0.3.40dev
 ~~~~~~~~~~
 
@@ -24,6 +47,7 @@ v0.3.40dev
   - If lmfit gives no standard errors, one message says that the CRLBs are used instead. It was one message for each ``sd`` column, e.g. ``a_sd is all None, use crlb instead!``.
   - ``run_parallel_fitting_with_progress`` raises a ``ValueError`` if the FIDs do not have as many points as the FID of the shared object. Every fit failed in this case, but the log said that the fitting was completed.
   - ``amaresFit`` without ``-o`` saves the results to the current directory with the name of the FID file, e.g. ``fid_amares.csv``. It crashed after the fit.
+  - Updated the tutorials. All of them show how to set the log level, in a commented-out cell after ``import pyAMARES``. They were rerun with this version, except ``Remove_Metabolite_residuals.ipynb``, because its raw data are not in the repository. The numbers in ``simple_tutorial.ipynb`` and ``HSVDinitializer_unknowncompounds.ipynb`` change slightly, because their simulated noise is random. ``X-Nuclei_Example.ipynb`` sets ``g`` of the 129Xe gas and RBC peaks to 0 before the second fit. Otherwise, the gas linewidth depends on where the first fit stops.
 
 **Fixed**
   - A peak whose amplitude starts practically at 0, e.g. at 1e-12, no longer stays at 0 with ``leastsq``. If a weak peak was fitted as 0, it could be missing from all later fits that started from this result, e.g. in a batch. Free amplitudes now start at 1e-3 of the largest amplitude or higher. Other fits do not change.

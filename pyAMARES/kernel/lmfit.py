@@ -1,12 +1,20 @@
+import inspect
 import re
 from datetime import datetime
+from functools import partial
 
 import numpy as np
 import pandas as pd
 from lmfit import Minimizer, Parameters
 from loguru import logger
 
-from .fid import Compare_to_OXSA, fft_params
+from .fid import (
+    Compare_to_OXSA,
+    apply_fir_filters,
+    check_fir_filters,
+    fft_params,
+    model_fid,
+)
 from .objective_func import default_objective, objective_range
 
 
@@ -359,6 +367,39 @@ def _start_above_zero(params, fid):
     return params
 
 
+def _is_objective_range(objective_func):
+    """True for ``objective_range``, also inside ``functools.partial``, as it can be used in a batch"""
+    return getattr(objective_func, "func", objective_func) is objective_range
+
+
+def _fitted_points(fid_parameters, fit_range, objective_func):
+    """
+    First point, and last point + 1, of the part of the spectrum that is fitted, or None for the whole FID
+
+    It is limited by ``fit_range``, by the range of ``filter_fid_by_ppm``, and by the points in
+    ``functools.partial(objective_range, fit_range=(first, last + 1))``.
+    """
+    from ..util import get_ppm_limit
+
+    ranges = [ppm_range for _, ppm_range in fid_parameters.fir_filters or ()]
+    if fit_range is not None:
+        ranges.append(fit_range)
+    limits = [get_ppm_limit(fid_parameters.ppm, ppm_range) for ppm_range in ranges]
+    limits = [(first, last + 1) for first, last in limits]
+    if isinstance(objective_func, partial) and _is_objective_range(objective_func):
+        points = objective_func.keywords.get("fit_range")
+        if points is not None:
+            limits.append(slice(*points).indices(len(fid_parameters.fid))[:2])
+    if not limits:
+        return None
+    first, end = max(limit[0] for limit in limits), min(limit[1] for limit in limits)
+    if first >= end:
+        raise ValueError(
+            f"There is nothing to fit: the ranges {ranges} (ppm) do not overlap."
+        )
+    return int(first), int(end)
+
+
 def fitAMARES_kernel(
     fid_parameters,
     fitting_parameters,
@@ -379,6 +420,7 @@ def fitAMARES_kernel(
         fit_range (tuple or None, optional): The fitting range in ppm, e.g. ``(4.3, 0.2)``, converted to spectral
           indices with ``get_ppm_limit``. Uses full range if None. Requires an ``objective_func`` that accepts
           ``fit_range``; ``default_objective`` is replaced by ``objective_range`` automatically.
+          The points at both ends of the range are used (the last one was left out before 0.3.41).
         fit_kws (dict or str, optional): Options to pass to the lmfit.Minimizer, or ``"legacy"`` for the stopping rules
           used before 0.3.40. See ``fitAMARES`` for details.
 
@@ -388,45 +430,42 @@ def fitAMARES_kernel(
     """
     timebefore = datetime.now()
     fitting_parameters = _start_above_zero(fitting_parameters, fid_parameters.fid)
-    if fit_range is None:
-        min_obj = Minimizer(
-            objective_func,
-            fitting_parameters,
-            fcn_kws={"x": fid_parameters.timeaxis, "fid": fid_parameters.fid},
-        )
-    else:
-        import inspect
-
-        from ..util import get_ppm_limit
-
-        if objective_func is default_objective:
+    fid_parameters.fir_filters = check_fir_filters(fid_parameters)
+    points = _fitted_points(fid_parameters, fit_range, objective_func)
+    fid_parameters.fitted_points = points  # For the CRLBs
+    fcn_kws = {"x": fid_parameters.timeaxis, "fid": fid_parameters.fid}
+    if points is not None and objective_func is default_objective:
+        if fit_range is not None:
             logger.info(
                 "fit_range is set; using objective_range instead of default_objective"
             )
-            objective_func = objective_range
-        else:
-            sig_params = inspect.signature(objective_func).parameters.values()
-            if not any(
-                p.name == "fit_range" or p.kind is p.VAR_KEYWORD for p in sig_params
-            ):
-                raise TypeError(
-                    f"fit_range is set but objective_func {objective_func.__name__!r} has no "
-                    "'fit_range' argument. Use pyAMARES.objective_range or an objective "
-                    "function that accepts fit_range."
-                )
-        fit_range = get_ppm_limit(fid_parameters.ppm, fit_range)
+        objective_func = objective_range
+    sig_params = inspect.signature(objective_func).parameters.values()
+    any_keyword = any(p.kind is p.VAR_KEYWORD for p in sig_params)
+    accepted = {p.name for p in sig_params}
+    func_name = getattr(objective_func, "__name__", repr(objective_func))
+    if fit_range is not None and not (any_keyword or "fit_range" in accepted):
+        raise TypeError(
+            f"fit_range is set but objective_func {func_name!r} has no "
+            "'fit_range' argument. Use pyAMARES.objective_range or an objective "
+            "function that accepts fit_range."
+        )
+    if fit_range is not None or _is_objective_range(objective_func):
+        fcn_kws["fit_range"] = points
+    if fid_parameters.fir_filters:
+        if not (any_keyword or "fir_filters" in accepted):
+            raise TypeError(
+                f"The FID was filtered with filter_fid_by_ppm but objective_func {func_name!r} has no "
+                "'fir_filters' argument, so it would not apply the filter to the model. Use pyAMARES.objective_range "
+                "or an objective function that accepts fir_filters. Set fir_filters of the FID object to None to fit "
+                "without this correction, as before 0.3.41. The amplitudes and phases are then those after the filter."
+            )
+        fcn_kws["fir_filters"] = fid_parameters.fir_filters
+    if points is not None:
         logger.debug(
-            f"Fitting range {fid_parameters.ppm[fit_range[0]]} ppm to {fid_parameters.ppm[fit_range[1]]} ppm!"
+            f"Fitting range {fid_parameters.ppm[points[0]]} ppm to {fid_parameters.ppm[points[1] - 1]} ppm!"
         )
-        min_obj = Minimizer(
-            objective_func,
-            fitting_parameters,
-            fcn_kws={
-                "x": fid_parameters.timeaxis,
-                "fid": fid_parameters.fid,
-                "fit_range": fit_range,
-            },
-        )
+    min_obj = Minimizer(objective_func, fitting_parameters, fcn_kws=fcn_kws)
 
     legacy = isinstance(fit_kws, str)
     if legacy:
@@ -489,6 +528,9 @@ def fitAMARES(
     This function applies the AMARES fitting algorithm to the provided FID and fitting parameters,
     optionally plotting the results and modifying the parameters in place.
 
+    If the FID was filtered with ``filter_fid_by_ppm``, the same filter is applied to the model, and only the ppm range
+    of the filter is fitted (**new in 0.3.41**). The amplitudes and phases are those of the peaks before the filter.
+
     Args:
         fid_parameters (argspace namespace): The FID parameters to be used in the fitting process.
         fitting_parameters (lmfit.Parameters): The initial parameters for lmfitting
@@ -498,8 +540,9 @@ def fitAMARES(
         fit_range (tuple or None, optional): The ppm range, e.g. ``(4.3, 0.2)``, in which the residual is minimized
           in the frequency domain. Order does not matter. Defaults to None (whole FID, time domain).
           With the default ``objective_func``, ``objective_range`` is used automatically; a custom
-          ``objective_func`` must accept a ``fit_range`` keyword argument. The CRLBs and the reported noise
-          are still computed from the whole FID.
+          ``objective_func`` must accept a ``fit_range`` keyword argument. The CRLBs and their noise variance are
+          calculated from this range only (**changed in 0.3.41**). They were calculated from the whole FID before, and
+          were far too large if there was other signal outside the range. The ``SNR`` still uses the end of the FID.
         inplace (bool, optional): If True, the original fid_parameters will be modified.
                                     Otherwise, a copy will be modified and returned.
         plotParameters (argparse.Namespace or None, optional): A namespace containing parameters for plotting and data processing. The namespace includes:
@@ -582,7 +625,7 @@ def fitAMARES(
 
     # report_fit(out_obj)
     report_amares(out_obj.params, fid_parameters, verbose=False)  # CRLB estimation
-    resultfid = fft_params(fid_parameters.timeaxis, out_obj.params, fid=True)
+    resultfid = model_fid(out_obj.params, fid_parameters)
     print_lmfit_fitting_results(
         out_obj
     )  # New in 0.3.14. Print out key fitting such as iterations and chi-square.
@@ -599,9 +642,7 @@ def fitAMARES(
     amares_to_plot_pd.columns = ["freq", "name"]
 
     fid_parameters.amares_to_plot_pd = amares_to_plot_pd
-    fid_parameters.fitted_fid = fft_params(
-        timeaxis=fid_parameters.timeaxis, params=out_obj.params, fid=True
-    )
+    fid_parameters.fitted_fid = resultfid
 
     if ifplot:
         if plotParameters is None:
@@ -662,14 +703,15 @@ def plotAMARES(fid_parameters, fitted_params=None, plotParameters=None, filename
         amares_arr = fft_params(
             fid_parameters.timeaxis, fitted_params, fid=True, return_mat=True
         ).T
+        amares_arr = apply_fir_filters(
+            amares_arr, getattr(fid_parameters, "fir_filters", None)
+        )
     combined_plot(
         amares_arr,
         ppm=fid_parameters.ppm,
         p_pd=fid_parameters.amares_to_plot_pd,
         fid=fid_parameters.fid,
-        fid_fit=fft_params(
-            timeaxis=fid_parameters.timeaxis, params=fitted_params, fid=True
-        ),
+        fid_fit=model_fid(fitted_params, fid_parameters),
         xlim=plotParameters.xlim,
         title="AMARES Fitting Result",
         xlabel="ppm",
