@@ -159,6 +159,62 @@ def test_demo_fit_matches_the_library():
     assert "inputs have changed" in at.warning[0].value
 
 
+def test_stopped_fit_shows_a_warning(tmp_path, monkeypatch):
+    original = pyAMARES.fitAMARES
+
+    def stopped(**kwargs):
+        return original(**kwargs, fit_kws={"max_nfev": 10})
+
+    at = start()
+    upload_pk(at, "pk.csv", SINGLET)
+    upload_fid(at, library_fid(SINGLET, tmp_path))
+    monkeypatch.setattr(pyAMARES, "fitAMARES", stopped)
+    click(at, "Start AMARES Fitting")
+    check(at)
+    assert len(at.warning) == 1
+    assert "stopped before it converged" in at.warning[0].value
+
+    # A new fit replaces the warning
+    monkeypatch.setattr(pyAMARES, "fitAMARES", original)
+    click(at, "Start AMARES Fitting")
+    check(at)
+    assert len(at.warning) == 0
+
+
+def test_warning_about_a_clipped_link(tmp_path):
+    # Peak_B is linked to Peak_A + 3 ppm, but its upper bound is lower
+    lines = SINGLET.decode().splitlines()
+    row = next(i for i, line in enumerate(lines) if line.startswith("chemicalshift"))
+    lines[row] = "chemicalshift,5,Peak_A+3ppm"
+    pk = "\n".join(lines).encode()
+    fid = library_fid(SINGLET, tmp_path)
+    bounds = next(
+        i for i in range(row + 1, len(lines)) if lines[i].startswith("chemicalshift")
+    )
+    lines[bounds] = 'chemicalshift,"(4, 6)","(-10, 7)"'
+    clipped = "\n".join(lines).encode()
+    at = start()
+    for table, count in ((pk, 0), (clipped, 1)):
+        upload_pk(at, "pk.csv", table)
+        upload_fid(at, fid)
+        click(at, "Start AMARES Fitting")
+        check(at)
+        assert len(at.warning) == count
+    assert "clipped to its bound" in at.warning[0].value
+
+
+def test_warnings_of_other_sessions_are_not_shown():
+    import threading
+
+    with gui.captured_warnings() as messages:
+        other = threading.Thread(target=gui.logger.warning, args=("other",))
+        other.start()
+        other.join()
+        gui.logger.warning("mine")
+    gui.logger.warning("later")
+    assert messages == ["mine"]
+
+
 def test_fit_with_one_peak(tmp_path):
     # There is no result_sum if there is only one peak
     pk = pd.read_csv(io.BytesIO(SINGLET), skiprows=1)[["Index", "Peak_A"]]

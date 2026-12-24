@@ -38,6 +38,12 @@ v0.3.40dev
   - ``amaresFit --truncate_initial_points`` is no longer ignored.
   - ``HSVDinitializer`` no longer prints its internal tables.
 
+Web interface
+^^^^^^^^^^^^^
+
+**Fixed**
+  - Warnings about a fit are shown with its results, e.g. if it stopped before it converged. They were only written to the log of the server.
+
 v0.3.39dev
 ~~~~~~~~~~
 

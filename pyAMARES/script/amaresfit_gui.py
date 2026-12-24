@@ -5,6 +5,7 @@ Run it locally with ``streamlit run pyAMARES/script/amaresfit_gui.py``.
 Streamlit Community Cloud installs ``requirements.txt`` from this folder.
 """
 
+import contextlib
 import hashlib
 import io
 import os
@@ -52,6 +53,26 @@ def get_plot_lock():
     two users plotting at the same time could otherwise get each other's figure.
     """
     return threading.Lock()
+
+
+@contextlib.contextmanager
+def captured_warnings():
+    """
+    Collect the warnings of pyAMARES, which otherwise only appear in the server log.
+
+    Only from the current thread, because every session shares the same logger.
+    """
+    messages = []
+    thread_id = threading.get_ident()
+    handler_id = logger.add(
+        lambda message: messages.append(message.record["message"]),
+        level="WARNING",
+        filter=lambda record: record["thread"].id == thread_id,
+    )
+    try:
+        yield messages
+    finally:
+        logger.remove(handler_id)
 
 
 def read_example(filename):
@@ -453,7 +474,8 @@ def run_fit(fid_name, fid_data, pk_csv, output_prefix, settings):
           and ``hsvd_components``, the number of HSVD components or None.
 
     Returns:
-        dict: The result table, the files to download and the plot in SVG format.
+        dict: The result table, the files to download, the plot in SVG format and
+          the warnings.
     """
     hsvd_components = settings["hsvd_components"]
     if pk_csv is None and hsvd_components is None:
@@ -461,7 +483,7 @@ def run_fit(fid_name, fid_data, pk_csv, output_prefix, settings):
             "Please upload a Prior Knowledge file, or use HSVD for initial parameters."
         )
 
-    with tempfile.TemporaryDirectory() as temp_dir:
+    with tempfile.TemporaryDirectory() as temp_dir, captured_warnings() as messages:
         fid_path = os.path.join(temp_dir, "fid" + os.path.splitext(fid_name)[1])
         with open(fid_path, "wb") as f:
             f.write(fid_data)
@@ -503,6 +525,16 @@ def run_fit(fid_name, fid_data, pk_csv, output_prefix, settings):
         with open(svg_path, encoding="utf-8") as f:
             svg = f.read()
 
+    # max_nfev cannot be set here, and the warning also appears if only the
+    # initializer stopped, which does not matter if the fit itself converged
+    warnings = [m for m in dict.fromkeys(messages) if "max_nfev" not in m]
+    if fitted.out_obj.aborted:
+        warnings.insert(
+            0,
+            "The fit stopped before it converged. These are the best results found "
+            "until then. Please check the initial values and bounds.",
+        )
+
     # There is no sum over multiplets with HSVD, or if there is only one peak
     if hsvd_components is None and hasattr(fitted, "result_sum"):
         table = fitted.result_sum
@@ -516,6 +548,7 @@ def run_fit(fid_name, fid_data, pk_csv, output_prefix, settings):
     return {
         "table": shown_table,
         "svg": svg,
+        "warnings": warnings,
         "files": [
             (
                 "Download CSV Results",
@@ -898,6 +931,8 @@ def fitting_page(pk_csv, mhz, sw, deadtime, demo_mode):
         st.markdown("---")
         st.header("Analysis Results")
         show_outdated_warning(result, signature)
+        for warning in result["warnings"]:
+            st.warning(warning)
         st.subheader("Fitting Results")
         st.dataframe(result["table"])
         st.subheader("Download Results")
