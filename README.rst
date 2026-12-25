@@ -69,7 +69,7 @@ Run pyAMARES in any web browser
    :target: https://pyamares.streamlit.app/
    :alt: Streamlit App
 
-No installation required - just visit the `link <https://pyamares.streamlit.app/>`_ and start fittting your MRS data right away!
+No installation required - just visit the `link <https://pyamares.streamlit.app/>`_ and start fitting your MRS data right away!
 
 Run pyAMARES as standard-alone script
 -------------------------------------
@@ -135,7 +135,7 @@ Fitting Result for Example 31P MRS data
 Contributing
 ============
 PyAMARES is currently in its early stages of development and is actively being improved. 
-We welcome contributions to pyAMARES! Please see our `CONTRIBUTING.rst <CONTRIBUTING.rst>`_ guidelines for more information on how to get started.
+We welcome contributions to pyAMARES! Please see our `CONTRIBUTING.rst <https://github.com/HawkMRS/pyAMARES/blob/main/CONTRIBUTING.rst>`_ guidelines for more information on how to get started.
 
 How to cite
 ===========
